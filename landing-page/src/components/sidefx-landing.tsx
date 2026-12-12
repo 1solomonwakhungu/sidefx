@@ -69,7 +69,15 @@ function GithubIcon({ className = "h-4 w-4" }: { className?: string }) {
   );
 }
 
-export function SidefxLanding() {
+export function SidefxLanding({
+  specsSection,
+  compareSection,
+  ecosystemSection,
+}: {
+  specsSection?: React.ReactNode;
+  compareSection?: React.ReactNode;
+  ecosystemSection?: React.ReactNode;
+}) {
   const [theme, setTheme] = React.useState<"light" | "dark">("light");
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [installId, setInstallId] = React.useState<InstallMethodId>("uv-pip");
@@ -307,7 +315,7 @@ export function SidefxLanding() {
               aria-hidden="true"
               className="h-1.5 w-1.5 rounded-full bg-[var(--t-success)]"
             />
-            {SITE_META.version} · Zero-LLM · Python 3.11+ stdlib
+            {SITE_META.version} · $0 MIT Open Source · 0 LLM Calls · Python 3.11+ · Updated {SITE_META.updatedYear}
           </TonalChip>
 
           <h1 className="t-display text-[38px] sm:text-[54px] lg:text-[62px] mb-5 max-w-3xl">
@@ -316,10 +324,11 @@ export function SidefxLanding() {
 
           <p className="t-body text-[16px] sm:text-[18px] text-[var(--t-ink-secondary)] max-w-2xl mb-8">
             <strong className="font-medium text-[var(--t-ink)]">sidefx</strong>{" "}
-            puts a durable SQLite WAL write-ahead journal, transparent stdio MCP
-            proxy, CLI mutation wrapper, read-only crash reconciler, and
-            ground-truth session receipts in front of external writes — with
-            zero runtime dependencies.
+            is an idempotent MCP proxy, CLI mutation wrapper, and local SQLite
+            WAL journal that prevents duplicate{" "}
+            <code className="font-mono text-[15px] text-[var(--t-ink)]">git push</code>,{" "}
+            <code className="font-mono text-[15px] text-[var(--t-ink)]">gh</code>,
+            and MCP writes with zero LLM calls and zero runtime dependencies.
           </p>
 
           {/* Primary & Secondary CTAs */}
@@ -434,6 +443,9 @@ export function SidefxLanding() {
           </SurfaceTile>
         </section>
 
+        {/* Literal SSR Specifications & Pricing Table */}
+        {specsSection}
+
         {/* Interactive Setup & Output Explorer */}
         <section id="setup" className="flex flex-col gap-6">
           <div className="flex flex-col gap-2 max-w-2xl">
@@ -517,6 +529,9 @@ export function SidefxLanding() {
             </div>
           </SurfaceTile>
         </section>
+
+        {/* Honest Incumbent Comparison, Trade-Offs & 60-Second Quick-Start */}
+        {compareSection}
 
         {/* 6-Card Architecture Bento */}
         <section id="architecture" className="flex flex-col gap-6">
@@ -983,13 +998,17 @@ export function SidefxLanding() {
               FAQ
             </TonalChip>
             <h2 className="t-headline text-[28px] sm:text-[34px]">
-              Operational details
+              Operational & comparison details
             </h2>
             <p className="t-body text-[14.5px]">
-              How reconciliation, deterministic action IDs, timeout restarts,
-              and secret redaction work in practice.
+              Pricing, zero-LLM guarantees, comparisons with hooks, Temporal,
+              and LangSmith, plus reconciliation, deterministic IDs, and secret
+              redaction.
             </p>
-            <div className="pt-1">
+            <div className="pt-1 flex flex-col items-start gap-2">
+              <ChevronLink href="/compare">
+                Open full comparison guide
+              </ChevronLink>
               <ChevronLink
                 href={SITE_META.repoUrl}
                 target="_blank"
@@ -1004,6 +1023,9 @@ export function SidefxLanding() {
             <TonalAccordion items={FAQ_ITEMS} defaultOpenIndex={0} />
           </div>
         </section>
+
+        {/* Related harlo.dev Ecosystem */}
+        {ecosystemSection}
       </main>
 
       {/* Footer */}
@@ -1013,12 +1035,20 @@ export function SidefxLanding() {
             <BrandMark className="h-5 w-5 shrink-0" />
             <span className="font-medium text-[var(--t-ink)]">sidefx</span>
             <span>·</span>
-            <span>MIT License</span>
+            <span>$0 MIT License</span>
             <span>·</span>
             <span>{SITE_META.version}</span>
+            <span>·</span>
+            <span>Updated {SITE_META.updatedYear}</span>
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
+            <a
+              href="/compare"
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              Compare
+            </a>
             <a
               href={SITE_META.repoUrl}
               target="_blank"
@@ -1034,6 +1064,18 @@ export function SidefxLanding() {
               className="hover:text-[var(--t-ink)] transition-colors"
             >
               PyPI
+            </a>
+            <a
+              href={SITE_META.compactLedgerUrl}
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              compact-ledger
+            </a>
+            <a
+              href={SITE_META.handoffVerifyUrl}
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              handoff-verify
             </a>
             <a
               href={SITE_META.harloUrl}

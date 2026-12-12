@@ -6,16 +6,23 @@
 
 # sidefx
 
-**Outbound effects journal, transparent stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts for AI agents.**
+**Idempotent MCP proxy, CLI mutation wrapper, local SQLite WAL write-ahead journal, crash recovery for AI agents, and ground-truth session receipts.**
 
-**Website:** [sidefx.harlo.dev](https://sidefx.harlo.dev) · **PyPI:** [pypi.org/project/sidefx](https://pypi.org/project/sidefx/)
+**Website:** [sidefx.harlo.dev](https://sidefx.harlo.dev) · **Comparison:** [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/compare) · **PyPI:** [pypi.org/project/sidefx](https://pypi.org/project/sidefx/) · **Ecosystem:** [harlo.dev](https://harlo.dev)
+
+- **Cost & License:** `$0` / Free / MIT Open Source (`v0.1.2`, Updated 2026 — no cloud plan, no telemetry)
+- **LLM Calls:** `0 LLM calls` (no LLM calls — 100% deterministic local execution)
+- **Storage:** Local SQLite WAL (`.sidefx/journal.db`, `PRAGMA journal_mode=WAL`, `synchronous=FULL`, `0700`/`0600` POSIX permissions)
+- **Runtime:** Pure Python `>=3.11` standard library (`0` third-party runtime dependencies; CI-tested 3.11–3.13)
+- **Compatibility:** Transparent stdio MCP proxy (`Claude Code`, `Codex`, `Cursor`) + CLI wrapper for `git push`, `gh`, `curl`, and deploy scripts
+- **Verified Proof:** `6/6` chaos scenarios PASS · `0` duplicate remote writes · `100.0%` receipt accuracy (`uvx sidefx eval`) · `~+0.02 ms` MCP read passthrough / `~+8.0 ms` write-ahead
 
 When an AI agent mutates external state (`gh issue create`, `git push`, MCP `tools/call`, webhooks, payments), two failure modes happen repeatedly:
 
 1. **Timeouts and crashes cause duplicate writes** — the agent retries without knowing whether the first call already landed on the remote service.
 2. **Handoff summaries miss or hallucinate side effects** — session wrap-ups are written from compressed model context instead of durable execution records.
 
-`sidefx` places a durable SQLite write-ahead journal (`WAL` + `synchronous=FULL`) in front of mutating MCP and CLI calls:
+`sidefx` places a durable local SQLite write-ahead journal (`WAL` + `synchronous=FULL`) in front of mutating MCP and CLI calls:
 
 - **Write-ahead intent log:** Atomically claims `(actor, target, action_id)` as `pending` *before* dispatching any external write. Rejects modified payloads under a reused `action_id` and blocks blind retries with `OUTCOME UNKNOWN — reconcile before retrying`.
 - **Automatic MCP protocol guidance & timeout recovery:** Appends concise `sidefx` protocol instructions to MCP `initialize` responses automatically, persists a stable workspace session across proxy restarts, and supports opt-in `--restart-on-timeout` recovery for wedged single-threaded MCP servers without poisoning later unrelated calls.
@@ -23,15 +30,19 @@ When an AI agent mutates external state (`gh issue create`, `git push`, MCP `too
 - **Deterministic preflight guardrails:** Enforces `.sidefx.json` required arguments (`required: true`), numeric caps (`min`/`max`), string allowlists/denylists, and domain allowlists/denylists before any upstream tool is called.
 - **Ground-truth receipts:** Renders compact Markdown, plain-text, or JSON receipts strictly from SQLite rows via `sidefx report` and integrates cleanly with Claude Code's `Stop` hook (`sidefx hook claude-code` — silent when 0 side effects occurred, loud warning on unresolved actions).
 
-**Zero LLM calls. Zero third-party runtime dependencies. Pure Python standard library (`>=3.11`).**
-
 ---
 
 ## Quick Start
 
+Try with zero install via `uvx sidefx`, or install globally with `uv tool install sidefx`:
+
 ```bash
-uv tool install sidefx              # 1. install (or run with zero install via `uvx sidefx`)
-cd your-repo && sidefx init         # 2. write .sidefx.json
+# 1. Verify locally with zero install (runs 6 real fault-injection chaos scenarios)
+uvx sidefx eval --verbose
+
+# 2. Install globally (or keep using `uvx sidefx ...`) and initialize .sidefx.json
+uv tool install sidefx
+cd your-repo && sidefx init
 ```
 
 3. Put `sidefx mcp-proxy --deterministic-ids --` in front of any stdio MCP server command (full configs for Claude Code, Cursor, and Codex are [below](#drop-in-mcp-proxy-setup)):
@@ -40,13 +51,17 @@ cd your-repo && sidefx init         # 2. write .sidefx.json
 { "command": "sidefx", "args": ["mcp-proxy", "--deterministic-ids", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."] }
 ```
 
-4. Wrap mutating shell commands (`git push` and `gh issue/pr create/comment` derive deterministic action IDs automatically):
+4. Wrap mutating shell commands to prevent duplicate `git push` and `gh` writes (`git push` and `gh issue/pr create/comment` derive deterministic action IDs automatically):
 
 ```bash
 sidefx wrap -- git push origin feat/retries
 ```
 
-5. Check what happened with `sidefx status` or `sidefx report`, and verify your setup with `sidefx doctor`.
+5. Reconcile timeouts and print ground-truth receipts (`sidefx doctor` checks your setup):
+
+```bash
+sidefx reconcile && sidefx report --format markdown
+```
 
 The journal lives in `.sidefx/journal.db` next to `.sidefx.json`, and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` never picks the journal up.
 
@@ -557,3 +572,34 @@ uv run python evals/benchmark.py --json
 - **Durable SQLite WAL journal (`src/sidefx/journal.py`):** Opens with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL` (plus `PRAGMA fullfsync=ON` on macOS), `UNIQUE (actor, target, action_id)`, attempt-fenced `BEGIN IMMEDIATE` state transitions, and owner-only POSIX permissions (`0700` directory, `0600` database, `-wal`/`-shm` sidecars, and `current-session`).
 - **Read-only queries never mutate state:** `sidefx status`, `sidefx report`, and `sidefx reconcile --dry-run` open SQLite in strict read-only URI mode (`mode=ro`, `PRAGMA query_only=ON`).
 - **Sanitized receipts & redacted errors:** ANSI escape sequences, BiDi/control characters, and Markdown link/heading injection payloads are stripped and code-fenced before rendering; inline URL credentials, query strings, token-like webhook path segments, and `Bearer`/`Basic` tokens are redacted before persisting targets or stderr error details.
+
+---
+
+## Comparison vs. Alternatives (2026)
+
+Full interactive guide: [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/compare)
+
+| Tool / Approach | Cost & License | Runtime Footprint | Zero-LLM | Write-Ahead Idempotency & Preflight | Crash Reconciliation & Receipts | Best Fit |
+|---|---|---|---|---|---|---|
+| **sidefx (`v0.1.2`)** | **$0 / Free (MIT Open Source)** | Single local SQLite WAL file; Python `>=3.11` stdlib (`0` deps) | **Yes — 0 LLM calls** | Write-ahead SQLite claim before dispatch + `.sidefx.json` preflight (`-32001`) + payload-mismatch guard (`-32004`) | Read-only `git ls-remote` & GitHub REST reconcilers + `sidefx resolve` + read-only SQLite session receipts | Coding agents (`Claude Code`, `Codex`, `Cursor`) making external MCP/CLI writes that must not run twice |
+| **Raw Claude Code / Codex hooks** | `$0` (built into harness) | Shell scripts per hook event; no durable state store | Yes (unless hook calls an LLM) | DIY — hooks do not maintain an atomic write-ahead journal or cross-process race lock | None built-in; cannot prove whether a timed-out remote write landed without external reconciliation | Formatting, linting, static blocklists, or wiring `sidefx hook claude-code` into `Stop` |
+| **Temporal / durable execution frameworks** | OSS server (self-hosted ops) or paid Temporal Cloud | Server cluster + worker fleet + persistence DB + SDK workflow code | Yes (deterministic replay) | Strong durable activity execution across distributed workers, requires authoring SDK workflows | Workflow history replay for SDK activities; does not proxy arbitrary stdio MCP servers or ad-hoc `git`/`gh` CLI calls | Long-running backend microservices, multi-host sagas, and distributed workflow orchestration |
+| **LangSmith / Langfuse observability** | Freemium / paid SaaS or self-hosted server stack | Cloud ingestion or Postgres/ClickHouse backend + tracing SDKs | N/A (traces LLM calls; evals may use LLM judges) | None — passive tracing records calls after the fact; does not block duplicate writes or enforce preflight caps | No crash reconciliation or remote state recovery; focused on prompt/token traces and eval dashboards | Prompt debugging, LLM latency/cost analytics, and model evaluation |
+| **Manual `--dry-run` flags & retry scripts** | `$0` | Ad-hoc shell flags or custom wrapper scripts | Yes | Fragile — many tools lack `--dry-run` or idempotency keys; retry loops re-send after response-loss timeouts | Manual inspection only; no unified journal, payload-hash check, or session receipt | One-off human-supervised commands reviewed before execution |
+
+### When NOT to use `sidefx`
+
+- **Distributed multi-host workflows & sagas:** `sidefx` writes to a single local SQLite WAL file per workspace. Use **Temporal** (or a server-backed workflow engine) for cross-host workers and multi-day sagas.
+- **Prompt tracing, token costs, or LLM evals:** `sidefx` makes `0` LLM calls and never records prompts, completions, or raw payloads. Pair it with **LangSmith** or **Langfuse** for model observability.
+- **Local-only or read-only developer commands:** Do not wrap `git commit`, `pytest`, builds, or read-only queries (`sidefx wrap` adds `~+67 ms` of startup + WAL overhead).
+- **Hands-free reconciliation for arbitrary SaaS APIs:** Built-in read-only reconcilers currently cover `git push` and GitHub issues, PRs, and comments. For Stripe, Linear, Slack, or custom webhooks, `sidefx` still blocks blind retries with `OUTCOME UNKNOWN` (`-32002`), but requires running `sidefx resolve --landed|--not-landed` after checking the remote API.
+
+---
+
+## Related Deterministic Agent Tools (`harlo.dev`)
+
+`sidefx` is part of the [harlo.dev](https://harlo.dev) suite of zero-LLM, local-first safety and verification tools for AI coding agents:
+
+- **[sidefx](https://sidefx.harlo.dev)** — Local SQLite WAL outbound effects journal, transparent stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts.
+- **[compact-ledger](https://compact-ledger.harlo.dev)** — Zero-LLM compaction memory that pins verbatim user rules, corrections, failing-test trajectories, and edit-thrash warnings across context compaction.
+- **[handoff-verify](https://handoff-verify.harlo.dev)** — Deterministic, zero-LLM claim and scope verifier that checks AI agent transcripts and subagent handoffs against actual tool-call evidence.
