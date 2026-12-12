@@ -41,9 +41,9 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://sidefx.harlo.dev"
+Documentation = "https://sidefx.harlo.dev"
 Repository = "https://github.com/1solomonwakhungu/sidefx"
 Issues = "https://github.com/1solomonwakhungu/sidefx/issues"
-Documentation = "https://github.com/1solomonwakhungu/sidefx#readme"
 
 [project.scripts]
 sidefx = "sidefx.cli:main"

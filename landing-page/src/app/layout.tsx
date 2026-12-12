@@ -6,11 +6,12 @@ const SITE_URL = "https://sidefx.harlo.dev";
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: {
-    default: "sidefx — Write-Ahead Outbound Effects Journal for AI Agents",
+    default:
+      "sidefx — Idempotent MCP Proxy, CLI Wrapper & Local SQLite Journal for AI Agents",
     template: "%s — sidefx",
   },
   description:
-    "Durable SQLite WAL write-ahead journal, transparent stdio MCP proxy, CLI mutation wrapper, read-only crash reconciler, and ground-truth session receipts for AI agents. Pure Python 3.11+ stdlib, zero LLM calls.",
+    "$0 MIT open-source idempotent MCP proxy, CLI mutation wrapper, local SQLite WAL write-ahead journal, crash recovery for AI agents, and ground-truth session receipts. 0 LLM calls, Python 3.11+ stdlib, Claude Code / Codex / Cursor compatible.",
   alternates: {
     canonical: "/",
   },
@@ -18,15 +19,17 @@ export const metadata: Metadata = {
     type: "website",
     url: SITE_URL,
     siteName: "sidefx",
-    title: "sidefx — Write-Ahead Outbound Effects Journal for AI Agents",
+    title:
+      "sidefx — Idempotent MCP Proxy, CLI Wrapper & Local SQLite Journal for AI Agents",
     description:
-      "Stop duplicate external writes after timeouts and crashes. Pure Python 3.11+ stdlib SQLite WAL journal, stdio MCP proxy, CLI wrapper, crash reconciler, and ground-truth receipts.",
+      "Prevent duplicate git push, gh, and MCP writes after timeouts and crashes. $0 MIT open source, 0 LLM calls, local SQLite WAL journal, crash reconciler, and ground-truth session receipts.",
   },
   twitter: {
     card: "summary_large_image",
-    title: "sidefx — Write-Ahead Outbound Effects Journal for AI Agents",
+    title:
+      "sidefx — Idempotent MCP Proxy, CLI Wrapper & Local SQLite Journal for AI Agents",
     description:
-      "Durable SQLite WAL journal, stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts for AI agents.",
+      "$0 MIT open-source local SQLite WAL journal, stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts with 0 LLM calls.",
   },
 };
 

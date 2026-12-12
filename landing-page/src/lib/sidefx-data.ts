@@ -5,21 +5,279 @@ import type { AccordionItemData } from "@/components/tonal/accordion";
 
 export const SITE_META = {
   version: "v0.1.2",
+  semver: "0.1.2",
+  license: "MIT",
+  updatedYear: "2026",
+  dateModified: "2026-12-12",
+  siteUrl: "https://sidefx.harlo.dev",
   repoUrl: "https://github.com/1solomonwakhungu/sidefx",
   pypiUrl: "https://pypi.org/project/sidefx/",
   harloUrl: "https://harlo.dev",
+  compactLedgerUrl: "https://compact-ledger.harlo.dev",
+  handoffVerifyUrl: "https://handoff-verify.harlo.dev",
   tonalUrl: "https://tonal.harlo.dev",
   skillsUrl: "https://skills.sh",
 };
 
 export const NAV_LINKS = [
-  { href: "#architecture", label: "Architecture" },
+  { href: "#specs", label: "Specs" },
   { href: "#setup", label: "Setup" },
-  { href: "#contract", label: "Contract" },
+  { href: "#compare", label: "Compare" },
+  { href: "#architecture", label: "Architecture" },
   { href: "#chaos-evals", label: "Chaos Evals" },
-  { href: "#benchmarks", label: "Benchmarks" },
   { href: "#faq", label: "FAQ" },
 ] as const;
+
+export interface SpecTableRow {
+  attribute: string;
+  specification: string;
+  details: string;
+}
+
+export const SPEC_TABLE_ROWS: SpecTableRow[] = [
+  {
+    attribute: "Category",
+    specification: "Idempotent MCP proxy, CLI wrapper & crash recovery for AI agents",
+    details:
+      "Outbound effects journal, transparent stdio MCP proxy, CLI mutation wrapper, fail-closed crash reconciler, and ground-truth session receipts.",
+  },
+  {
+    attribute: "Pricing & License",
+    specification: "$0 / Free / MIT Open Source",
+    details:
+      "100% free and open source under the MIT License. No cloud tier, no API keys, no seat fees, and no telemetry.",
+  },
+  {
+    attribute: "LLM Calls",
+    specification: "0 LLM calls",
+    details:
+      "Fully deterministic local execution. Preflight guardrails, journaling, reconciliation, and receipts never call an LLM.",
+  },
+  {
+    attribute: "Storage Engine",
+    specification: "Local SQLite WAL (.sidefx/journal.db)",
+    details:
+      "PRAGMA journal_mode=WAL, synchronous=FULL (+ fullfsync=ON on macOS), UNIQUE (actor, target, action_id), attempt-fenced BEGIN IMMEDIATE transitions.",
+  },
+  {
+    attribute: "Runtime & Dependencies",
+    specification: "Pure Python >= 3.11 stdlib · 0 third-party runtime dependencies",
+    details:
+      "Uses only Python standard library modules (sqlite3, json, urllib, subprocess, hashlib, uuid, argparse, threading). CI-tested on Python 3.11, 3.12, and 3.13.",
+  },
+  {
+    attribute: "Install / Zero-Install",
+    specification: "uvx sidefx · uv tool install sidefx · pip install sidefx",
+    details:
+      "Run with zero install via uvx sidefx, install globally with uv/pip, or add as a Claude Code plugin or Agent Skill (npx skills add 1solomonwakhungu/sidefx).",
+  },
+  {
+    attribute: "MCP Client Compatibility",
+    specification: "Claude Code / Codex / Cursor compatible (transparent stdio MCP proxy)",
+    details:
+      "Prefix any stdio MCP server command in .mcp.json, .cursor/mcp.json, or ~/.codex/config.toml with sidefx mcp-proxy --deterministic-ids --.",
+  },
+  {
+    attribute: "CLI Mutation Wrapper",
+    specification: "Prevent duplicate git push, gh issues/PRs, curl webhooks & deploy scripts",
+    details:
+      "sidefx wrap -- auto-derives deterministic action IDs for git push and gh issue/pr create|comment; supports explicit --action-id for curl and scripts.",
+  },
+  {
+    attribute: "Crash Recovery & Exit Codes",
+    specification: "Fail-closed OUTCOME UNKNOWN (-32002 · exit 75 / 124)",
+    details:
+      "Blocks blind retries after timeouts or crashes. Reconciles read-only via git ls-remote and GitHub REST markers, or records manual verification via sidefx resolve.",
+  },
+  {
+    attribute: "Measured Latency",
+    specification: "~+0.02 ms MCP read passthrough · ~+8.0 ms MCP write-ahead · ~0.044 ms replay",
+    details:
+      "Single-run benchmark (evals/benchmark.py, macOS arm64, Python 3.13.14, SQLite 3.53.1) with fullfsync WAL durability enabled; CLI wrap adds ~+67 ms.",
+  },
+  {
+    attribute: "Chaos Verification",
+    specification: "6/6 chaos scenarios PASS · 0 duplicate remote writes · 100.0% receipt accuracy",
+    details:
+      "Self-contained fault-injection suite (uvx sidefx eval) across mock GitHub HTTP, bare git pre/post-receive hooks, subprocess MCP server, and 4 concurrent OS workers.",
+  },
+  {
+    attribute: "Privacy & Security",
+    specification: "SHA-256 hashes only · Secret redaction · 0700 / 0600 POSIX permissions",
+    details:
+      "Never stores raw CLI argv or raw MCP tool arguments. Redacts URL credentials, webhook tokens, and Bearer/API keys; writes .sidefx/.gitignore automatically.",
+  },
+  {
+    attribute: "Release & Freshness",
+    specification: "v0.1.2 · Updated 2026 · Published on PyPI & GitHub",
+    details:
+      "Canonical docs at sidefx.harlo.dev, package on pypi.org/project/sidefx, source on github.com/1solomonwakhungu/sidefx.",
+  },
+];
+
+export interface ComparisonRow {
+  tool: string;
+  highlight?: boolean;
+  cost: string;
+  footprint: string;
+  zeroLlm: string;
+  idempotency: string;
+  reconciliation: string;
+  bestFit: string;
+}
+
+export const COMPARISON_ROWS: ComparisonRow[] = [
+  {
+    tool: "sidefx (v0.1.2)",
+    highlight: true,
+    cost: "$0 / Free (MIT Open Source)",
+    footprint: "Single local SQLite WAL file; Python >= 3.11 stdlib (0 runtime deps)",
+    zeroLlm: "Yes — 0 LLM calls",
+    idempotency:
+      "Write-ahead SQLite claim before dispatch + deterministic preflight rules (-32001) + payload-mismatch guard (-32004)",
+    reconciliation:
+      "Read-only git ls-remote & GitHub REST reconcilers + sidefx resolve + read-only SQLite session receipts",
+    bestFit:
+      "Coding agents (Claude Code, Codex, Cursor) making external MCP or CLI writes that must not happen twice",
+  },
+  {
+    tool: "Raw Claude Code / Codex hooks",
+    cost: "$0 (built into harness)",
+    footprint: "Shell scripts per hook event; no built-in durable state store",
+    zeroLlm: "Yes (unless hook calls an LLM)",
+    idempotency:
+      "DIY — hooks run before/after tool calls but do not maintain an atomic write-ahead journal or block concurrent races",
+    reconciliation:
+      "None built-in; end-of-turn hooks cannot prove whether a timed-out remote write landed without external reconciliation",
+    bestFit:
+      "Lightweight formatting, linting, static blocklists, or wiring sidefx hook claude-code into Stop",
+  },
+  {
+    tool: "Temporal / durable execution frameworks",
+    cost: "OSS server (self-hosted ops) or paid Temporal Cloud",
+    footprint: "Cluster/server + worker fleet + persistence DB + SDK workflow rewrites",
+    zeroLlm: "Yes (deterministic workflow replay)",
+    idempotency:
+      "Strong durable activity execution across distributed workers, but requires authoring code inside Temporal SDK workflows",
+    reconciliation:
+      "Workflow history replay for SDK activities; does not transparently proxy arbitrary stdio MCP servers or ad-hoc git/gh CLI commands",
+    bestFit:
+      "Long-running backend microservices, multi-host sagas, and production workflow orchestration",
+  },
+  {
+    tool: "LangSmith / Langfuse observability",
+    cost: "Freemium / paid SaaS or self-hosted server stack",
+    footprint: "Cloud ingestion or Postgres/ClickHouse backend + tracing SDKs",
+    zeroLlm: "N/A (monitors LLM traces; evals may use LLM judges)",
+    idempotency:
+      "None — passive tracing logs what happened after the fact; does not block duplicate writes or enforce preflight caps",
+    reconciliation:
+      "No crash reconciliation or remote state recovery; focuses on prompt/token traces, latency, and evaluation dashboards",
+    bestFit:
+      "Prompt debugging, LLM latency/cost analytics, and dataset evaluation across model runs",
+  },
+  {
+    tool: "Manual --dry-run flags & retry scripts",
+    cost: "$0",
+    footprint: "Ad-hoc shell flags or custom wrapper scripts per command",
+    zeroLlm: "Yes",
+    idempotency:
+      "Fragile — many tools lack --dry-run or idempotency keys, and retry loops re-send after response-loss timeouts",
+    reconciliation:
+      "Manual inspection only; no unified journal, no payload-hash check, and no session-wide ground-truth receipt",
+    bestFit:
+      "One-off human-supervised commands where an operator inspects every preview before running",
+  },
+];
+
+export interface TradeoffItem {
+  title: string;
+  description: string;
+}
+
+export const WHEN_NOT_TO_USE: TradeoffItem[] = [
+  {
+    title: "Distributed multi-host workflows & sagas",
+    description:
+      "sidefx writes to a single local SQLite WAL file per workspace. If you need distributed worker fleets, durable timers across days, or microservice sagas, use Temporal (or a server-backed workflow engine).",
+  },
+  {
+    title: "Prompt tracing, token costs, or LLM evals",
+    description:
+      "sidefx intentionally makes 0 LLM calls and never records prompts, completions, or raw payloads. Pair it with LangSmith or Langfuse when you need model observability.",
+  },
+  {
+    title: "Local-only or read-only developer commands",
+    description:
+      "Do not wrap git commit, pytest, builds, or read-only lookups. sidefx adds ~+67 ms of CLI startup overhead and is built specifically for external mutations that must not fire twice.",
+  },
+  {
+    title: "Automatic reconciliation for arbitrary SaaS APIs",
+    description:
+      "Built-in read-only reconcilers currently cover git push and GitHub issues, PRs, and comments. For Stripe, Linear, Slack, or custom webhooks, sidefx still blocks blind retries with OUTCOME UNKNOWN (-32002), but requires sidefx resolve --landed|--not-landed after checking the remote API.",
+  },
+];
+
+export interface QuickStartStep {
+  step: string;
+  title: string;
+  command: string;
+  note: string;
+}
+
+export const QUICKSTART_60S_STEPS: QuickStartStep[] = [
+  {
+    step: "01",
+    title: "Verify with zero install (uvx)",
+    command: "uvx sidefx eval --verbose",
+    note: "Runs all 6 chaos scenarios locally (0 duplicate remote writes, 100.0% receipt accuracy). Or install globally with uv tool install sidefx.",
+  },
+  {
+    step: "02",
+    title: "Initialize workspace config & guardrails",
+    command: "cd your-repo && sidefx init",
+    note: "Writes .sidefx.json and prepares .sidefx/journal.db (local SQLite WAL, 0700/0600 permissions, auto-.gitignore).",
+  },
+  {
+    step: "03",
+    title: "Protect stdio MCP servers & shell mutations",
+    command: "sidefx wrap -- git push origin feat/retries",
+    note: "Prefix MCP configs with sidefx mcp-proxy --deterministic-ids -- and wrap mutating CLI calls (git push, gh, curl) with sidefx wrap --.",
+  },
+  {
+    step: "04",
+    title: "Reconcile timeouts & print ground-truth receipts",
+    command: "sidefx reconcile && sidefx report --format markdown",
+    note: "Recovers lost refs read-only and prints a verifiable session receipt strictly from SQLite (mode=ro, 0 LLM calls).",
+  },
+];
+
+export interface SiblingTool {
+  name: string;
+  url: string;
+  tagline: string;
+}
+
+export const HARLO_SIBLING_TOOLS: SiblingTool[] = [
+  {
+    name: "compact-ledger",
+    url: "https://compact-ledger.harlo.dev",
+    tagline:
+      "Zero-LLM compaction memory that pins verbatim user rules, corrections, failing-test trajectories, and edit-thrash warnings across context compaction.",
+  },
+  {
+    name: "handoff-verify",
+    url: "https://handoff-verify.harlo.dev",
+    tagline:
+      "Deterministic, zero-LLM claim and scope verifier that audits AI agent transcripts and subagent handoffs against actual tool-call evidence.",
+  },
+  {
+    name: "harlo.dev",
+    url: "https://harlo.dev",
+    tagline:
+      "Parent index of deterministic AI agent infrastructure, CLI utilities, and open-source developer tools.",
+  },
+];
 
 export type InstallMethodId = "uv-pip" | "uvx" | "claude-plugin" | "agent-skill";
 
@@ -683,6 +941,26 @@ export const BENCHMARK_ROWS: BenchmarkRow[] = [
 ];
 
 export const FAQ_ITEMS: AccordionItemData[] = [
+  {
+    question: "Is sidefx free, and does it make any LLM calls?",
+    answer:
+      "Yes — sidefx is $0 / Free under the MIT Open Source license and makes 0 LLM calls. Every component (write-ahead SQLite WAL journaling, transparent stdio MCP proxy, preflight policy rules, read-only crash reconciliation, and ground-truth session receipts) runs locally in pure Python >= 3.11 standard library with zero third-party runtime dependencies.",
+  },
+  {
+    question: "How does sidefx compare to raw Claude Code or Codex hooks?",
+    answer:
+      "Raw Claude Code and Codex hooks run shell commands around tool events, but they do not provide an atomic write-ahead SQLite journal, payload-hash verification, cross-process race locking, or read-only crash reconciliation. sidefx complements hooks: it protects mutating stdio MCP calls and CLI commands with write-ahead idempotency, and ships a ready-to-wire Claude Code Stop hook (sidefx hook claude-code) that prints ground-truth receipts from SQLite and stays silent when 0 external writes occurred.",
+  },
+  {
+    question: "When should I use Temporal instead of sidefx?",
+    answer:
+      "Use Temporal (or another server-backed durable execution engine) when you are building distributed backend services, multi-host worker fleets, or long-lived microservice sagas authored in a workflow SDK. Use sidefx when you want a zero-infrastructure, single-file local SQLite safety layer in front of existing coding-agent stdio MCP servers and ad-hoc CLI commands (git push, gh, curl) with zero code rewrites.",
+  },
+  {
+    question: "How is sidefx different from LangSmith or Langfuse?",
+    answer:
+      "LangSmith and Langfuse are observability platforms for prompt tracing, token cost analytics, and model evaluations — they record what happened passively after calls run. sidefx is an active, local write-ahead safety boundary: it blocks policy violations before dispatch (-32001), prevents duplicate writes after timeouts or crashes (-32002 / exit 75, 124), reconciles remote state read-only, and generates receipts from SQLite without sending prompts or payloads to any server.",
+  },
   {
     question: "How do built-in reconcilers differ from sidefx resolve?",
     answer:
