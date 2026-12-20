@@ -101,12 +101,20 @@ uv sync --dev
 uv run sidefx --version
 ```
 
-### Claude Code Plugin
+### Codex CLI and Claude Code Plugins
 
-This repository ships as a Claude Code plugin (`.claude-plugin/plugin.json`, `hooks/hooks.json`, `skills/sidefx/SKILL.md`, and zero-dependency `bin/sidefx` launcher):
+This repository ships as a portable plugin (`plugin.json`, `.agents/plugins/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/hooks.json`, `skills/sidefx/SKILL.md`, and zero-dependency `bin/sidefx` launcher).
+
+**Codex CLI** (run in your terminal):
 
 ```bash
-# Add marketplace & install in Claude Code
+codex plugin marketplace add 1solomonwakhungu/sidefx
+codex plugin add sidefx@sidefx
+```
+
+**Claude Code** (run inside Claude Code):
+
+```text
 /plugin marketplace add 1solomonwakhungu/sidefx
 /plugin install sidefx@sidefx
 ```
@@ -603,3 +611,5 @@ Full interactive guide: [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/comp
 - **[sidefx](https://sidefx.harlo.dev)** — Local SQLite WAL outbound effects journal, transparent stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts.
 - **[compact-ledger](https://compact-ledger.harlo.dev)** — Zero-LLM compaction memory that pins verbatim user rules, corrections, failing-test trajectories, and edit-thrash warnings across context compaction.
 - **[handoff-verify](https://handoff-verify.harlo.dev)** — Deterministic, zero-LLM claim and scope verifier that checks AI agent transcripts and subagent handoffs against actual tool-call evidence.
+
+<!-- mcp-name: io.github.1solomonwakhungu/sidefx -->

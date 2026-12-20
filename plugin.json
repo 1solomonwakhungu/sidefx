@@ -1,0 +1,46 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sidefx",
+  "version": "0.1.2",
+  "description": "Outbound effects journal, transparent stdio MCP proxy, CLI mutation wrapper, crash reconciler, and ground-truth session receipts for AI agents.",
+  "author": {
+    "name": "Solomon Wakhungu",
+    "url": "https://github.com/1solomonwakhungu"
+  },
+  "homepage": "https://sidefx.harlo.dev",
+  "repository": "https://github.com/1solomonwakhungu/sidefx",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "idempotency",
+    "journal",
+    "agents",
+    "agent-skills",
+    "safety",
+    "receipts"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "sidefx",
+        "shortDescription": "Idempotent MCP proxy and CLI mutation journal.",
+        "longDescription": "Wrap mutating CLI commands and stdio MCP servers behind a local SQLite write-ahead journal so retries after timeouts or crashes do not blindly resend external writes, and session receipts come from disk.",
+        "developerName": "Solomon Wakhungu",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://sidefx.harlo.dev",
+        "defaultPrompt": [
+          "Wrap this git push with sidefx so retries cannot double-push.",
+          "Configure sidefx mcp-proxy in front of my configured stdio MCP server.",
+          "Run sidefx reconcile and generate a Markdown receipt of external writes."
+        ],
+        "brandColor": "#1967D2",
+        "composerIcon": "./docs/brand/sidefx-icon-512.png",
+        "logo": "./docs/brand/sidefx-logo-256.png"
+      }
+    }
+  }
+}

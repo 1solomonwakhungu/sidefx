@@ -1,0 +1,72 @@
+# Smithery configuration file: https://smithery.ai/docs/config
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required:
+      - upstreamCommand
+    properties:
+      upstreamCommand:
+        type: string
+        description: "Executable for the upstream stdio MCP server to wrap (for example, npx or uvx)."
+      upstreamArgs:
+        type: array
+        items:
+          type: string
+        default: []
+        description: "Arguments passed to the upstream stdio MCP server."
+      journalPath:
+        type: string
+        description: "Optional writable path to the local SQLite journal file (recommended when the MCP client starts from an unwritable directory such as /)."
+      target:
+        type: string
+        description: "Optional short target name stored in the local sidefx journal (for example, mcp:github)."
+      deterministicIds:
+        type: boolean
+        default: true
+        description: "Derive deterministic session-scoped action IDs to prevent duplicate writes."
+      timeoutSeconds:
+        type: number
+        default: 30
+        exclusiveMinimum: 0
+        maximum: 86400
+        description: "Timeout in seconds for upstream tool calls before marking the action unknown."
+  commandFunction: |-
+    (config) => {
+      const args = ["sidefx", "mcp-proxy"];
+      if (config.journalPath) {
+        args.push(`--db=${config.journalPath}`);
+      }
+      if (config.target) {
+        args.push(`--target=${config.target}`);
+      }
+      if (config.deterministicIds !== false) {
+        args.push("--deterministic-ids");
+      }
+      if (
+        typeof config.timeoutSeconds === "number" &&
+        Number.isFinite(config.timeoutSeconds) &&
+        config.timeoutSeconds > 0 &&
+        config.timeoutSeconds <= 86400
+      ) {
+        args.push(`--timeout=${config.timeoutSeconds}`);
+      }
+      args.push("--", config.upstreamCommand);
+      if (Array.isArray(config.upstreamArgs)) {
+        args.push(...config.upstreamArgs);
+      }
+      return {
+        command: "uvx",
+        args,
+      };
+    }
+  exampleConfig:
+    upstreamCommand: "npx"
+    upstreamArgs:
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem"
+      - "."
+    journalPath: "~/.sidefx/journal.db"
+    target: "mcp:filesystem"
+    deterministicIds: true
+    timeoutSeconds: 30
