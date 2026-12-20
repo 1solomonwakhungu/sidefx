@@ -6,6 +6,8 @@
 
 # sidefx
 
+[![Listed in Awesome MCP Servers](https://sagargupta.online/awesome-mcp-servers/badge.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
+
 **Idempotent MCP proxy, CLI mutation wrapper, local SQLite WAL write-ahead journal, crash recovery for AI agents, and ground-truth session receipts.**
 
 **Website:** [sidefx.harlo.dev](https://sidefx.harlo.dev) · **Comparison:** [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/compare) · **PyPI:** [pypi.org/project/sidefx](https://pypi.org/project/sidefx/) · **Ecosystem:** [harlo.dev](https://harlo.dev)
