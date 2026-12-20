@@ -1,0 +1,64 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.1solomonwakhungu/sidefx",
+  "title": "sidefx",
+  "description": "Idempotent stdio MCP proxy with SQLite write-ahead journaling, preflight guardrails, and receipts.",
+  "websiteUrl": "https://sidefx.harlo.dev",
+  "icons": [
+    {
+      "src": "https://sidefx.harlo.dev/brand/sidefx-icon-512.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/1solomonwakhungu/sidefx",
+    "source": "github",
+    "id": "1468208161"
+  },
+  "version": "0.1.2",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "sidefx",
+      "version": "0.1.2",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp-proxy"
+        },
+        {
+          "type": "positional",
+          "value": "--deterministic-ids"
+        },
+        {
+          "type": "positional",
+          "value": "--"
+        },
+        {
+          "type": "positional",
+          "valueHint": "upstream_command",
+          "description": "Upstream stdio MCP server command and arguments to wrap",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SIDEFX_DB",
+          "description": "Writable path to the local SQLite journal file (recommended when the MCP client starts from an unwritable directory such as /)",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
