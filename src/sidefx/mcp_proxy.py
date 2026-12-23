@@ -74,6 +74,11 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The MCP Python SDK reports an unexpected exception inside a tool as exactly
+# "Error executing tool <name>" and withholds the reason, so the write may have landed.
+# Deliberate tool failures and argument validation errors continue with ": <details>".
+_BARE_TOOL_CRASH_RE = re.compile(r"\s*(?:Error executing tool [^\s:]+(?::\s+|\s*$))+")
+
 # Standard JSON-RPC 2.0 and sidefx application error codes
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -240,7 +245,10 @@ def _build_cached_response_frame(client_id: Any, cached_result_json: bytes) -> b
 def _is_ambiguous_error_text(error_text: str | None) -> bool:
     if not error_text:
         return False
-    return _AMBIGUOUS_ERROR_RE.search(error_text) is not None
+    return (
+        _AMBIGUOUS_ERROR_RE.search(error_text) is not None
+        or _BARE_TOOL_CRASH_RE.fullmatch(error_text) is not None
+    )
 
 
 def _extract_result_ref_and_summary(result: Any) -> tuple[str | None, str | None]:
