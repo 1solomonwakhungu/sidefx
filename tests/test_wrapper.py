@@ -786,14 +786,15 @@ class TestWrapCliAndEdgeCases:
             assert res.stdout_bytes == b"ok\xff\xfe\n"
 
     def test_timeout_kills_sigterm_ignoring_grandchild_process_group(self, tmp_path: Path) -> None:
-        """N1: Even if parent exits on SIGTERM, SIGTERM-ignoring grandchild must be SIGKILLed."""
+        """N1: Even if parent exits on SIGTERM, SIGTERM-ignoring grandchild must be SIGKILLed
+        once the grace period is over."""
         db_path = tmp_path / "journal.db"
         marker_file = tmp_path / "grandchild_wrote.txt"
         pid_file = tmp_path / "grandchild.pid"
         grandchild_code = (
             "import signal, time; "
             "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "time.sleep(1.5); "
+            "time.sleep(20); "
             f"open({str(marker_file)!r}, 'w').write('leaked')"
         )
         parent_code = (
@@ -892,9 +893,10 @@ class TestWrapCliAndEdgeCases:
                 action_id="race-wrap",
                 target="t",
             )
-            assert res.exit_code == 1
+            # Someone gave up on this attempt, but it succeeded: its own result wins.
+            assert res.exit_code == 0
             assert "important-stdout" in res.stdout
-            assert "concurrently" in (res.error or "")
+            assert res.status == ActionStatus.RECONCILED
 
             # If concurrently reconciled while command succeeded, exit code is 0!
             res_ok = wrap_command(

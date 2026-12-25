@@ -73,6 +73,7 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     # Transport failures as worded by Go, Swift, Python and Node HTTP clients.
     r"connection\s+(?:was\s+|has\s+been\s+)?(?:lost|abort)|closed\s+network\s+connection|"
     r"server\s+disconnected|remote\s+end\s+closed|other\s+side\s+closed|premature\s+close|"
+    r"empty\s+reply\s+from\s+server|peer\s+closed\s+connection|"
     r"incompleteread|eof\s+occurred|:\s*eof\s*$|"
     r"(?:operation|request|stream|response\s+body)\b.{0,200}\baborted|"
     # A bare "canceled", "terminated" or "internal error" gives no reason at all.

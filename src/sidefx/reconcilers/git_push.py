@@ -6,6 +6,8 @@ import math
 import os
 import re
 import subprocess
+import time
+import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +65,8 @@ class GitPushSpec:
     is_force: bool
     reconcilable: bool
     reason: str | None = None
+    # A short ``--delete v1`` whose name matched neither a branch nor a tag on the remote.
+    delete_ref_guessed: bool = False
 
     def to_meta(self) -> dict[str, Any]:
         """Serialize into compact metadata for durable storage in the journal."""
@@ -137,6 +141,7 @@ def _ls_remote_ref(
       - ``(False, None, "<error>")`` -> command failed, timed out, or returned ambiguous output.
     """
     endpoint = _resolve_push_endpoint(remote, cwd=cwd)
+    started = time.monotonic()
     proc = _run_git(
         ["ls-remote", "--", endpoint, remote_ref],
         cwd=cwd,
@@ -152,6 +157,21 @@ def _ls_remote_ref(
 
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
+        # Over HTTP, git reads a captive portal or proxy page (200, any body) as a repository
+        # without refs. Absence is only proven when the same endpoint lists some other branch.
+        if urllib.parse.urlsplit(endpoint).scheme.lower() in ("http", "https"):
+            left = max(0.1, timeout_seconds - (time.monotonic() - started))
+            heads = _run_git(
+                ["ls-remote", "--heads", "--", endpoint], cwd=cwd, timeout_seconds=left
+            )
+            if heads is None or heads.returncode != 0 or not heads.stdout.strip():
+                safe_remote = redact_remote_for_display(remote)
+                return (
+                    False,
+                    None,
+                    f"{safe_remote} listed no branches at all, so sidefx cannot tell whether "
+                    f"{remote_ref} is absent or something else answered for the remote",
+                )
         return True, None, None
 
     matched_shas: list[str] = []
@@ -229,6 +249,14 @@ def _normalize_remote_ref(raw_ref: str, *, src_full_ref: str | None = None) -> s
     return f"refs/heads/{raw_ref}"
 
 
+_DRY_RUN_REASON = "Dry-run git push is not reconcilable"
+
+
+def is_dry_run_push(spec: GitPushSpec) -> bool:
+    """Return True when ``git push`` was given ``--dry-run``/``-n`` and so writes nothing."""
+    return spec.reason == _DRY_RUN_REASON
+
+
 def _resolve_local_object_sha(ref: str, *, cwd: Path) -> str | None:
     """Resolve exact local git object SHA (works for commits AND annotated tags)."""
     proc = _run_git(["rev-parse", "--verify", ref], cwd=cwd)
@@ -278,6 +306,7 @@ def inspect_git_push(
     repo_cwd, push_args, global_unsupported = extracted
     is_delete = False
     is_force = False
+    is_dry_run = False
     is_multi_or_unsupported = global_unsupported is not None
     unsupported_reason: str | None = global_unsupported
     repo_flag: str | None = None
@@ -309,8 +338,7 @@ def inspect_git_push(
             idx += 1
             continue
         if tok in ("-n", "--dry-run"):
-            is_multi_or_unsupported = True
-            unsupported_reason = "Dry-run git push is not reconcilable"
+            is_dry_run = True
             idx += 1
             continue
         if tok == "--repo":
@@ -338,8 +366,7 @@ def inspect_git_push(
             if "f" in flags:
                 is_force = True
             if "n" in flags:
-                is_multi_or_unsupported = True
-                unsupported_reason = "Dry-run git push is not reconcilable"
+                is_dry_run = True
             idx += 1
             continue
         if tok.startswith("-"):
@@ -350,6 +377,10 @@ def inspect_git_push(
 
     remote: str | None = positionals[0] if positionals else repo_flag
     refspecs: list[str] = positionals[1:] if len(positionals) > 1 else []
+
+    if is_dry_run:
+        is_multi_or_unsupported = True
+        unsupported_reason = _DRY_RUN_REASON
 
     if is_multi_or_unsupported:
         return GitPushSpec(
@@ -416,6 +447,8 @@ def inspect_git_push(
 
     remote_ref: str | None = None
     expected_sha: str | None = None
+    local_src = "HEAD"
+    short_delete_name: str | None = None
 
     if not refspecs:
         if is_delete:
@@ -546,6 +579,8 @@ def inspect_git_push(
         if raw_spec.startswith("+"):
             is_force = True
             raw_spec = raw_spec[1:]
+        if raw_spec == "@":
+            raw_spec = "HEAD"  # git's shorthand for HEAD
 
         if ":" in raw_spec:
             src_ref, dst_ref = raw_spec.split(":", 1)
@@ -565,13 +600,16 @@ def inspect_git_push(
                         reason="Empty delete refspec",
                     )
                 remote_ref = _normalize_remote_ref(dst_ref)
+                short_delete_name = None if dst_ref.startswith("refs/") else dst_ref
             else:
                 src_full = _resolve_symbolic_full_name(src_ref, cwd=repo_cwd)
                 remote_ref = _normalize_remote_ref(dst_ref or src_ref, src_full_ref=src_full)
+                local_src = src_ref
                 expected_sha = _resolve_local_object_sha(src_ref, cwd=repo_cwd)
         else:
             if is_delete:
                 remote_ref = _normalize_remote_ref(raw_spec)
+                short_delete_name = None if raw_spec.startswith("refs/") else raw_spec
             else:
                 # Explicit colon-less refspecs can be remapped by `remote.<r>.push` or
                 # `push.default=upstream`/`tracking` — fail closed instead of guessing!
@@ -623,6 +661,7 @@ def inspect_git_push(
                     remote_ref = f"refs/heads/{current_branch}"
                 else:
                     remote_ref = _normalize_remote_ref(raw_spec, src_full_ref=src_full)
+                local_src = raw_spec
                 expected_sha = _resolve_local_object_sha(raw_spec, cwd=repo_cwd)
 
     if remote_ref is None or (not is_delete and expected_sha is None):
@@ -641,13 +680,27 @@ def inspect_git_push(
 
     before_known = False
     before_sha: str | None = None
+    delete_ref_guessed = False
     if probe_remote and remote is not None:
+        started = time.monotonic()
         ok, current_sha, _ = _ls_remote_ref(
             remote, remote_ref, cwd=repo_cwd, timeout_seconds=timeout_seconds
         )
+        if ok and current_sha is None and is_delete and short_delete_name is not None:
+            # `--delete v1` names a branch or a tag; git picks whichever the remote has.
+            tag_ref = f"refs/tags/{short_delete_name}"
+            left = max(0.1, timeout_seconds - (time.monotonic() - started))
+            ok, current_sha, _ = _ls_remote_ref(remote, tag_ref, cwd=repo_cwd, timeout_seconds=left)
+            if current_sha is not None:
+                remote_ref = tag_ref
+            else:
+                delete_ref_guessed = ok
         if ok:
             before_known = True
             before_sha = current_sha
+        if not is_delete:
+            # The probe can take seconds; record the commit that git will push now.
+            expected_sha = _resolve_local_object_sha(local_src, cwd=repo_cwd) or expected_sha
 
     return GitPushSpec(
         cwd=str(repo_cwd),
@@ -659,7 +712,47 @@ def inspect_git_push(
         is_delete=is_delete,
         is_force=is_force,
         reconcilable=True,
+        delete_ref_guessed=delete_ref_guessed,
     )
+
+
+# git prints these before it has sent anything: no local ref, no destination, or no answer to
+# the first contact ("Could not read from remote repository" and "unable to access" are only
+# printed while the remote's ref list is being read).
+_PUSH_NOT_SENT_RE = re.compile(
+    r"^(?:"
+    r"fatal: The current branch .+ has no upstream branch\.|"
+    r"fatal: You are not currently on a branch\.|"
+    r"fatal: No configured push destination\.|"
+    r"fatal: not a git repository|"
+    r"fatal: .+ does not appear to be a git repository|"
+    r"fatal: Could not read from remote repository\.|"
+    r"fatal: unable to access |"
+    r"error: src refspec .+ does not match any"
+    r")",
+    re.MULTILINE,
+)
+# One line per ref: a flag character, then `[summary]` or `<old>..<new>`.
+_PUSH_REF_STATUS_RE = re.compile(
+    r"^ ([ +*=!t-]) (\[[^\]\n]+\]|[0-9a-f]+\.{2,3}[0-9a-f]+)", re.MULTILINE
+)
+
+
+def push_was_refused(argv: Sequence[str], stderr: str) -> bool:
+    """Return True only when git's own output proves that a failed push changed nothing."""
+    if any(tok == "--quiet" or re.fullmatch(r"-[a-zA-Z]*q[a-zA-Z]*", tok) for tok in argv):
+        return False  # quiet pushes hide the refs that did land
+    if "--porcelain" in argv or re.search(r"RPC failed|remote end hung up", stderr):
+        return False  # the ref lines are on stdout, or the reply was lost after sending
+    statuses = _PUSH_REF_STATUS_RE.findall(stderr)
+    if statuses:
+        return all(
+            flag == "!" and summary in ("[rejected]", "[remote rejected]")
+            for flag, summary in statuses
+        )
+    # "To <remote>" heads the result of a push; git's advice also has lines starting with "To".
+    contacted = re.search(r"^To (?!push the |have this )", stderr, re.MULTILINE) is not None
+    return not contacted and _PUSH_NOT_SENT_RE.search(stderr) is not None
 
 
 class GitPushReconciler:
@@ -813,6 +906,7 @@ class GitPushReconciler:
             state=ReconcileState.UNKNOWN,
             details=(
                 f"Remote ref {remote} {remote_ref} is {curr_desc} (expected {expected_sha[:12]}) "
-                "and pre-push remote state was unknown"
+                "and the remote could not be read before the push, so sidefx cannot prove that it "
+                "did not land; compare by hand and record the result with `sidefx resolve`"
             ),
         )

@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from pathlib import Path
 from typing import Any
 
 from sidefx.config import SidefxConfig, load_config
+from sidefx.guidance import replay_command
 from sidefx.journal import (
     ActionRecord,
     ActionStatus,
@@ -33,6 +36,8 @@ EXIT_ERROR = 1
 EXIT_USAGE = 2
 
 _MAX_NOTE_LENGTH = 500
+_ONE_TIME_CLI_ID_RE = re.compile(r"cli-[0-9a-f]{16}")
+_ONE_TIME_MCP_ID_RE = re.compile(r"mcp-[0-9a-f]{32}")
 _LANDED_STATUSES = (ActionStatus.CONFIRMED, ActionStatus.RECONCILED)
 
 
@@ -120,6 +125,34 @@ def _describe(record: ActionRecord) -> str:
     )
 
 
+def _landed_advice(record: ActionRecord, db_path: Path, config_path: str | None) -> str:
+    """Say what repeating the original call does now that it is recorded as landed."""
+    action_id = record.action_id
+    if _ONE_TIME_CLI_ID_RE.fullmatch(action_id):
+        replay = replay_command(
+            action_id,
+            db_path=db_path,
+            config_path=config_path,
+            target=record.target,
+            actor=record.actor,
+        )
+        return (
+            "Do not repeat the original command: it had a one-time ID, so it would run again. "
+            f"`{replay}` replays this result."
+        )
+    if _ONE_TIME_MCP_ID_RE.fullmatch(action_id):
+        return (
+            "Do not repeat the original call: it had a one-time ID, so it would be sent again. "
+            f'With the argument `_sidefx_action_id: "{action_id}"` it replays this result.'
+        )
+    if action_id.startswith("git-push-"):
+        return (
+            "Repeating the original push now replays the recorded result without re-sending it, "
+            "as long as the remote ref has not moved since."
+        )
+    return "Repeating the original call now replays the recorded result without re-sending it."
+
+
 def _fail(message: str, *, code: int = EXIT_ERROR) -> int:
     print(f"error: {message}", file=sys.stderr)
     return code
@@ -192,9 +225,11 @@ def handle_resolve_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
 
         record = matches[0]
 
-        if record.status in _LANDED_STATUSES or record.status == ActionStatus.FAILED:
-            agrees = (record.status in _LANDED_STATUSES) == sub_args.landed
-            if not agrees:
+        # A failed row may still be corrected to landed (a mistaken --not-landed, or a write that
+        # arrived late). The opposite would re-open a recorded write, so it stays refused.
+        already_landed = record.status in _LANDED_STATUSES
+        if already_landed or (record.status == ActionStatus.FAILED and not sub_args.landed):
+            if already_landed != sub_args.landed:
                 return _fail(
                     f"{_describe(record)} is already {record.status.value}; "
                     f"it cannot be resolved as {verdict.replace('_', ' ')}"
@@ -243,10 +278,8 @@ def handle_resolve_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
 
     transition = f"{record.status.value} -> {updated.status.value}"
     if sub_args.landed:
-        text = (
-            f"Resolved {_describe(record)} as landed ({transition}). "
-            "Repeating the original call now replays the recorded result without re-sending it."
-        )
+        advice = _landed_advice(record, db_path, sub_args.config_path)
+        text = f"Resolved {_describe(record)} as landed ({transition}). {advice}"
     else:
         text = (
             f"Resolved {_describe(record)} as not landed ({transition}). "

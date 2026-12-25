@@ -201,7 +201,7 @@ def _check_journal(
         gitignore_exists = False
 
     try:
-        journal_exists = db_path.exists()
+        journal_exists = db_path.exists() or db_path.is_symlink()
     except OSError as exc:
         return DoctorCheck(
             name="journal",
@@ -212,8 +212,13 @@ def _check_journal(
 
     if journal_exists:
         try:
+            if db_path.is_symlink():
+                raise JournalError("it is a symlink, and sidefx only writes to a regular file")
             with Journal.open_readonly(db_path) as journal:
                 counts = journal.count_by_status()
+                damage = journal.quick_check()
+                if damage:
+                    raise JournalError(f"SQLite quick_check reports damage: {damage}")
         except (JournalError, sqlite3.Error, OSError) as exc:
             return DoctorCheck(
                 name="journal",
