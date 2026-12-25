@@ -67,7 +67,7 @@ sidefx reconcile; sidefx report --format markdown
 
 `sidefx reconcile` exits non-zero while anything is still unresolved, so join the two with `;`, not `&&`.
 
-The journal lives in `.sidefx/journal.db` next to `.sidefx.json` (without a config: in the folder you run it from, so run `sidefx init` once at the repository root), and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` does not pick the journal up. If you point `journal_path` at a folder that already exists, add that folder to `.gitignore` yourself. Use one journal per repository, and never copy `journal.db` without its `-wal` file: the newest rows live there.
+The journal lives in `.sidefx/journal.db` next to `.sidefx.json` (without a config: in the folder you run it from, so run `sidefx init` at the repository root before the first write), and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` does not pick the journal up. If you point `journal_path` at a folder that already exists, add that folder to `.gitignore` yourself. Use one journal per repository, and never copy `journal.db` without its `-wal` file: the newest rows live there.
 
 ---
 
