@@ -565,12 +565,7 @@ class Journal:
                         if journal_dir.stat().st_uid == getuid():
                             os.chmod(journal_dir, 0o700)
             if not self._db_path.exists():
-                create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                if hasattr(os, "O_NOFOLLOW"):
-                    create_flags |= os.O_NOFOLLOW
-                with suppress(FileExistsError, OSError):
-                    fd = os.open(self._db_path, create_flags, 0o600)
-                    os.close(fd)
+                self._create_journal_file(self._db_path)
             target_str = str(self._db_path)
         else:
             target_str = ":memory:"
@@ -611,6 +606,42 @@ class Journal:
                     with suppress(OSError):
                         os.chmod(sidecar, 0o600)
         return conn
+
+    @staticmethod
+    def _create_journal_file(db_path: Path) -> None:
+        """Create a new journal so that it only ever appears with its schema in place.
+
+        Every process can then treat an existing file without an ``actions`` table as damaged
+        instead of new. Losing the race to another creator is fine: its file is used.
+        """
+        staged = db_path.with_name(f".{db_path.name}.new-{os.getpid()}-{os.urandom(4).hex()}")
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            os.close(os.open(staged, flags, 0o600))
+            conn = sqlite3.connect(str(staged), isolation_level=None)
+            try:
+                conn.execute("PRAGMA synchronous = FULL")
+                conn.execute("BEGIN IMMEDIATE")
+                for stmt in _SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+            try:
+                os.link(staged, db_path)
+            except FileExistsError:
+                pass
+            except OSError:
+                # No hard links on this filesystem. O_EXCL keeps the creation race safe.
+                with suppress(FileExistsError), open(db_path, "xb") as out:
+                    out.write(staged.read_bytes())
+        except (OSError, sqlite3.Error) as exc:
+            raise JournalError(f"Failed to create journal database {db_path}: {exc}") from exc
+        finally:
+            for leftover in (staged, Path(f"{staged}-journal")):
+                with suppress(OSError):
+                    leftover.unlink()
 
     def _open_readonly_conn(self) -> sqlite3.Connection:
         assert self._db_path is not None
@@ -769,6 +800,13 @@ class Journal:
                             f"Database {self._db_path} has an incompatible 'actions' table "
                             f"(missing columns: {', '.join(missing)})"
                         )
+                elif not self._is_memory:
+                    raise JournalError(
+                        f"{self._db_path} exists but holds no sidefx journal (missing 'actions' "
+                        "table), so earlier writes cannot be checked. Restore it from a backup. "
+                        "Only if nothing was recorded there, move the file away to start a new "
+                        "journal"
+                    )
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -835,6 +873,16 @@ class Journal:
                 return result
             except sqlite3.Error as exc:
                 raise JournalError(f"Failed to query PRAGMAs: {exc}") from exc
+
+    def quick_check(self) -> str | None:
+        """Return SQLite's first ``quick_check`` complaint, or None for an intact file."""
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                first = str(conn.execute("PRAGMA quick_check(1)").fetchone()[0])
+            except sqlite3.Error as exc:
+                raise JournalError(f"Failed to check the journal: {exc}") from exc
+        return None if first == "ok" else first
 
     def begin_action(
         self,
@@ -1244,7 +1292,11 @@ class Journal:
         result_ref: str | None = None,
         summary: str | None = None,
     ) -> ActionRecord:
-        """Transition a ``pending`` or ``unknown`` action to ``reconciled``."""
+        """Transition a ``pending`` or ``unknown`` action to ``reconciled``.
+
+        A ``failed`` action is accepted only when ``attempt`` names its current attempt, so a
+        late success or a corrected manual check can fix it while an older attempt cannot.
+        """
         checked_attempt = _validate_attempt(attempt)
         _validate_optional_text("result_ref", result_ref)
         _validate_optional_text("summary", summary)
@@ -1268,7 +1320,9 @@ class Journal:
                     actual_attempt=existing.attempt,
                 )
 
-            if existing.status not in (ActionStatus.PENDING, ActionStatus.UNKNOWN):
+            if existing.status not in (ActionStatus.PENDING, ActionStatus.UNKNOWN) and not (
+                existing.status == ActionStatus.FAILED and checked_attempt is not None
+            ):
                 raise InvalidStateTransitionError(
                     actor=actor,
                     target=target,
@@ -1435,6 +1489,7 @@ class Journal:
         session_id: str | None = None,
         actor: str | None = None,
         target: str | None = None,
+        action_id: str | None = None,
         status: ActionStatus | str | Iterable[ActionStatus | str] | None = None,
         surface: Surface | str | None = None,
         limit: int | None = None,
@@ -1453,6 +1508,9 @@ class Journal:
         if target is not None:
             clauses.append("target = ?")
             params.append(target)
+        if action_id is not None:
+            clauses.append("action_id = ?")
+            params.append(action_id)
         if surface is not None:
             surface_enum = _coerce_surface(surface)
             clauses.append("surface = ?")

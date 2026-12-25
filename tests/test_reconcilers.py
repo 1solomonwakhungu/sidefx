@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import threading
 import time
@@ -929,8 +930,14 @@ class TestReconcileCliAndOrchestration:
             assert updated.status == ActionStatus.RECONCILED
             assert updated.result_ref == issue["html_url"]
 
-        rc_all = main(["--db", str(db_path), "reconcile", "--all", "--github-api-url", base_url])
-        assert rc_all == 0
+        # "Not found" only counts once a slow server has had time to finish the write.
+        reconcile_all = ["--db", str(db_path), "reconcile", "--all", "--github-api-url", base_url]
+        assert main(reconcile_all) == 1
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00.000000Z'")
+        conn.commit()
+        conn.close()
+        assert main(reconcile_all) == 0
         _ = capsys.readouterr()
 
         with Journal.open_readonly(db_path) as j:
