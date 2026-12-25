@@ -324,9 +324,7 @@ def resolve_db_path(
       3. ``config.journal_path`` (relative paths resolved against ``config.source_path.parent``
          when discovered from a file, else ``cwd``).
       4. ``config.source_path.parent / ".sidefx/journal.db"`` when a config file was discovered.
-      5. Inside a git repository, the nearest existing ``.sidefx/journal.db`` up to the
-         repository root, else the root's, so every subfolder shares one journal.
-      6. ``<cwd>/.sidefx/journal.db``.
+      5. ``<cwd>/.sidefx/journal.db``.
     """
     if db_path is not None:
         raw = str(db_path).strip()
@@ -341,39 +339,26 @@ def resolve_db_path(
     base = cwd if cwd is not None else Path.cwd()
     if config is not None:
         if config.journal_path is not None:
-            configured = _expand_db_path(config.journal_path, "journal_path")
+            anchor = config.source_path.parent if config.source_path is not None else base
+            configured = _expand_db_path(config.journal_path, "journal_path", anchor)
             if not configured.is_absolute():
-                anchor = config.source_path.parent if config.source_path is not None else base
                 return anchor / configured
             return configured
         if config.source_path is not None:
             return config.source_path.parent / DEFAULT_DB_RELATIVE_PATH
 
-    return _default_db_path(base)
+    return base / DEFAULT_DB_RELATIVE_PATH
 
 
-def _expand_db_path(raw: str, source: str) -> Path:
+def _expand_db_path(raw: str, source: str, anchor: Path = Path()) -> Path:
     """Expand ``~`` and refuse a literal ``$HOME/...``, which would create a ``$HOME`` folder."""
     path = Path(raw).expanduser()
-    if raw.startswith("$") and not path.parent.exists():
+    if raw.startswith("$") and not (anchor / path).parent.exists():
         raise ValueError(
             f"{source} {raw!r} starts with a variable that was not expanded; "
             "use an absolute path or one that starts with ~/"
         )
     return path
-
-
-def _default_db_path(base: Path) -> Path:
-    start = Path(os.path.abspath(base))
-    folders = [start, *start.parents]
-    root = next((i for i, folder in enumerate(folders) if (folder / ".git").exists()), None)
-    if root is not None:
-        for folder in folders[: root + 1]:
-            if (folder / DEFAULT_DB_RELATIVE_PATH).exists():
-                return folder / DEFAULT_DB_RELATIVE_PATH
-        if root > 0:
-            return folders[root] / DEFAULT_DB_RELATIVE_PATH
-    return base / DEFAULT_DB_RELATIVE_PATH
 
 
 def _write_journal_gitignore(journal_dir: Path) -> None:

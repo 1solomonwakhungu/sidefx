@@ -430,7 +430,7 @@ def _cmd_init(args: argparse.Namespace, config: SidefxConfig) -> int:
     if outer is not None:
         print(
             f"note: {outer} no longer applies in this folder; the new file replaces it here, "
-            "including its preflight rules.",
+            "including its journal and preflight rules.",
             file=sys.stderr,
         )
     print(_INIT_NEXT_STEPS)

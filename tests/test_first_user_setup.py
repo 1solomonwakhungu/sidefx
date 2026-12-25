@@ -16,7 +16,7 @@ from sidefx.cli import main
 from sidefx.config import discover_config_path
 from sidefx.doctor import run_doctor
 from sidefx.hook import run_claude_code_stop_hook
-from sidefx.journal import Journal, resolve_db_path
+from sidefx.journal import Journal
 from sidefx.receipt import merge_claude_code_settings
 
 
@@ -155,25 +155,19 @@ def test_hook_receipt_stays_short(tmp_path: Path) -> None:
 # Journal and config paths
 
 
-def test_every_subfolder_of_a_repository_shares_one_journal(tmp_path: Path) -> None:
+def test_packages_of_one_repository_keep_separate_journals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`publish-1.2.0` in two packages is two writes, and `init` must not hide earlier rows."""
     repo = _repo(tmp_path / "repo")
-    sub = repo / "pkg" / "deep"
-    sub.mkdir(parents=True)
-    assert resolve_db_path(cwd=sub) == resolve_db_path(cwd=repo) == repo / ".sidefx/journal.db"
-
-
-def test_a_journal_already_in_a_subfolder_keeps_being_used(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
-    _write(repo / "pkg/.sidefx/journal.db", "s", "a1")
-    assert resolve_db_path(cwd=repo / "pkg") == repo / "pkg/.sidefx/journal.db"
-
-
-def test_outside_a_repository_the_journal_stays_in_the_current_folder(tmp_path: Path) -> None:
-    folder = tmp_path / "plain" / "sub"
-    folder.mkdir(parents=True)
-    (tmp_path / "plain/.sidefx").mkdir()
-    (tmp_path / "plain/.sidefx/journal.db").touch()
-    assert resolve_db_path(cwd=folder) == folder / ".sidefx/journal.db"
+    publish = [sys.executable, "-c", "print('x', file=open('published', 'a'))"]
+    for package in ("api", "web"):
+        (repo / package).mkdir()
+        monkeypatch.chdir(repo / package)
+        assert main(["wrap", "--action-id", "publish-1.2.0", "--", *publish]) == 0
+        assert main(["init"]) == 0
+        assert main(["wrap", "--action-id", "publish-1.2.0", "--", *publish]) == 0
+        assert (repo / package / "published").read_text() == "x\n"
 
 
 def test_unexpanded_variable_in_the_journal_path_is_refused(
@@ -184,6 +178,13 @@ def test_unexpanded_variable_in_the_journal_path_is_refused(
     assert main(["wrap", "--", sys.executable, "-c", "pass"]) == 1
     assert "was not expanded" in capsys.readouterr().err
     assert not (tmp_path / "$HOME").exists()
+    # A folder that already has that name keeps working, from every subfolder.
+    monkeypatch.delenv("SIDEFX_DB")
+    _write(tmp_path / "$HOME/journal.db", "s", "a1")
+    (tmp_path / ".sidefx.json").write_text('{"version": 1, "journal_path": "$HOME/journal.db"}')
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path / "sub")
+    assert main(["wrap", "--", sys.executable, "-c", "pass"]) == 0
 
 
 def test_journal_gitignore_is_never_seen_half_written(
