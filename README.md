@@ -248,7 +248,7 @@ sidefx wrap \
 ```
 
 - Automatically derives a deterministic session-scoped action ID and injects a compact marker `<!-- sidefx:id=<marker> -->` into the outgoing body.
-- If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the URL of the issue that was created instead of posting it again. Editing the title or body makes it a new write.
+- If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the URL of the issue that was created instead of posting it again. A changed title or body in the command is a new write. If someone removes the marker from the created issue before the retry, sidefx cannot find it and posts again.
 
 ### Git push (`git push`)
 
