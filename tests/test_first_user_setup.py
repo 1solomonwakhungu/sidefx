@@ -106,7 +106,7 @@ def test_hook_reports_a_journal_it_cannot_read(tmp_path: Path) -> None:
     (repo / ".sidefx").mkdir()
     (repo / ".sidefx/journal.db").write_bytes(b"not a database, long enough to be read" * 40)
     message = _hook(repo)
-    assert "cannot show this session's writes" in message
+    assert "writes may be missing here" in message
     assert "sidefx doctor" in message
 
 

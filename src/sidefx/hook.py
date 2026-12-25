@@ -336,7 +336,8 @@ def run_claude_code_stop_hook(
 def _broken_setup_message(detail: str) -> dict[str, str]:
     return {
         "systemMessage": (
-            f"WARNING: sidefx cannot show this session's writes: {sanitize_text(detail)}. "
+            f"WARNING: sidefx could not read its own files, so writes may be missing here: "
+            f"{sanitize_text(detail)}. "
             "Run `sidefx doctor`."
         )
     }
