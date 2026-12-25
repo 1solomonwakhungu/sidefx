@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -142,8 +143,32 @@ def load_receipt_data(
     )
 
 
-def render_receipt_markdown(data: ReceiptData) -> str:
+# uv: <cache>/archive-v0/<id>/bin/sidefx. pipx run: ~/.cache/pipx, ~/Library/Caches/pipx or
+# ~/.local/pipx/.cache.
+_TOOL_CACHE_PATTERN = (
+    r"/(?:archive|builds|environments)-v\d+/[^./][^/]*/(?:bin|Scripts)/"
+    r"|/(?:\.cache|Caches)/pipx/|/pipx/\.cache/"
+)
+
+
+def running_from_tool_cache(executable: str) -> bool:
+    """Tell a permanent install from the throwaway environment of ``uvx`` or ``pipx run``."""
+    return re.search(_TOOL_CACHE_PATTERN, executable) is not None
+
+
+def find_installed_sidefx() -> str | None:
+    """Return the ``sidefx`` on PATH that a later shell or hook will also find."""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("sidefx", path=folder) if folder else None
+        if found and not running_from_tool_cache(Path(found).as_posix()):
+            return found
+    return None
+
+
+def render_receipt_markdown(data: ReceiptData, *, max_rows: int | None = None) -> str:
     """Render a compact, human-scannable Markdown receipt strictly from journal rows.
+
+    ``max_rows`` keeps only the newest rows of each section and says how many were left out.
 
     All untrusted journal fields (action_id, target, result_ref, error, summary) are
     sanitized and wrapped in inline code spans so external strings cannot inject
@@ -199,7 +224,13 @@ def render_receipt_markdown(data: ReceiptData) -> str:
             continue
         lines.append("")
         lines.append(f"### {heading} ({len(records)})")
-        for rec in records:
+        hidden = max(0, len(records) - max_rows) if max_rows is not None else 0
+        if hidden:
+            scope = f"--session-id {shlex.quote(data.session_id)}" if data.session_id else "--all"
+            lines.append(
+                f"- ... {hidden} older not shown; run {_md_code(f'sidefx report {scope}')}"
+            )
+        for rec in records[hidden:]:
             parts = [
                 _md_code(rec.action_id),
                 _md_code(rec.surface.value),
@@ -438,22 +469,25 @@ def claude_code_stop_hook_snippet(
     }
 
 
-def _stop_hook_already_present(stop_entries: list[Any], command: str) -> bool:
+def _same_hook(existing: Any, command: str) -> bool:
+    return isinstance(existing, str) and (
+        existing.removeprefix("uvx ") == command.removeprefix("uvx ")
+    )
+
+
+def _find_stop_hook(stop_entries: list[Any], command: str) -> dict[str, Any] | None:
     for entry in stop_entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("type") == "command" and entry.get("command") == command:
-            return True
         nested = entry.get("hooks")
-        if isinstance(nested, list):
-            for hook in nested:
-                if (
-                    isinstance(hook, dict)
-                    and hook.get("type") == "command"
-                    and hook.get("command") == command
-                ):
-                    return True
-    return False
+        for hook in (entry, *(nested if isinstance(nested, list) else ())):
+            if (
+                isinstance(hook, dict)
+                and hook.get("type") == "command"
+                and _same_hook(hook.get("command"), command)
+            ):
+                return hook
+    return None
 
 
 def merge_claude_code_settings(
@@ -509,19 +543,13 @@ def merge_claude_code_settings(
     elif not isinstance(stop_list, list):
         raise ConfigError(f"Expected 'hooks.Stop' to be a JSON list in {settings_path}")
 
-    if _stop_hook_already_present(stop_list, command):
+    present = _find_stop_hook(stop_list, command)
+    if present is None:
+        stop_list.append({"hooks": [{"type": "command", "command": command}]})
+    elif command.startswith("uvx ") and present["command"] != command:
+        present["command"] = command  # Without an install, plain `sidefx` cannot run.
+    else:
         return existing, False
-
-    stop_list.append(
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": command,
-                }
-            ]
-        }
-    )
 
     content = json.dumps(existing, indent=2) + "\n"
     write_target.parent.mkdir(parents=True, exist_ok=True)
@@ -566,6 +594,8 @@ def handle_init_claude_code_cli(args: argparse.Namespace, config: SidefxConfig) 
         return 2
 
     cmd_parts = ["sidefx", "hook", "claude-code"]
+    if running_from_tool_cache(Path(sys.executable).as_posix()) and not find_installed_sidefx():
+        cmd_parts.insert(0, "uvx")  # `sidefx` alone would not be found when the hook runs.
     db_raw = getattr(args, "db_path", None)
     if db_raw:
         abs_db = str(Path(str(db_raw)).expanduser().resolve())

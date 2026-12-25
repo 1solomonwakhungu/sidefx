@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -231,6 +232,14 @@ def discover_config_path(cwd: Path | None = None) -> Path | None:
         candidate = current / CONFIG_FILENAME
         if candidate.is_file() and _is_owned_by_current_user(candidate):
             return candidate
+        if os.path.lexists(candidate):
+            # Its rules will not apply, so say so instead of skipping it in silence.
+            reason = (
+                "it belongs to another user (pass --config to use it anyway)"
+                if candidate.is_file()
+                else "it is not a readable file"
+            )
+            print(f"sidefx: ignoring {candidate}: {reason}", file=sys.stderr)
 
         # Stop after checking repository root or user home directory.
         if (current / ".git").exists():

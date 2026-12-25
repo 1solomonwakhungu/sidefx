@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import io
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from sidefx.config import (
     ConfigError,
     SidefxConfig,
     default_config_dict,
+    discover_config_path,
     load_config,
 )
 from sidefx.journal import (
@@ -281,6 +283,7 @@ def _format_status_text(
     actions: list[ActionRecord],
     *,
     journal_exists: bool,
+    matching: int | None = None,
 ) -> str:
     total = sum(counts.values())
     lines = [f"sidefx journal: {_sanitize_terminal_text(str(db_path))}"]
@@ -308,12 +311,15 @@ def _format_status_text(
             f"[{rec.status.value:<10}] {rec.surface.value:<4} {safe_tool} "
             f"target={safe_target} id={safe_id}{suffix}"
         )
+    if matching is not None and matching > len(actions):
+        lines.append("")
+        lines.append(f"Showing the newest {len(actions)} of {matching}. Use --limit to see more.")
     return "\n".join(lines)
 
 
 def _cmd_status(args: argparse.Namespace, config: SidefxConfig) -> int:
     db_path = resolve_db_path(args.db_path, config=config)
-    session_id = args.session_id
+    session_id = args.session_id or None
     statuses = [ActionStatus(s) for s in args.statuses] if args.statuses else None
     surface = Surface(args.surface) if args.surface else None
 
@@ -344,7 +350,12 @@ def _cmd_status(args: argparse.Namespace, config: SidefxConfig) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(_format_status_text(db_path, counts, actions, journal_exists=journal_exists))
+    matching = sum(counts[s] for s in (set(statuses) if statuses else ActionStatus))
+    print(
+        _format_status_text(
+            db_path, counts, actions, journal_exists=journal_exists, matching=matching
+        )
+    )
     return 0
 
 
@@ -365,6 +376,10 @@ def _cmd_init(args: argparse.Namespace, config: SidefxConfig) -> int:
     if dest.is_dir():
         print(f"error: {dest} is a directory", file=sys.stderr)
         return 1
+
+    outer: Path | None = None
+    if dest.name == CONFIG_FILENAME and not dest.exists():
+        outer = discover_config_path(dest.parent)
 
     content = json.dumps(default_config_dict(), indent=2) + "\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -412,6 +427,12 @@ def _cmd_init(args: argparse.Namespace, config: SidefxConfig) -> int:
                 tmp_path.unlink(missing_ok=True)
 
     print(f"Created {dest}")
+    if outer is not None:
+        print(
+            f"note: {outer} no longer applies in this folder; the new file replaces it here, "
+            "including its journal and preflight rules.",
+            file=sys.stderr,
+        )
     print(_INIT_NEXT_STEPS)
     return 0
 
@@ -446,6 +467,10 @@ def _dispatch_optional(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning a process exit code."""
+    for stream in (sys.stdout, sys.stderr):
+        # A receipt must not crash on a terminal or pipe that is not UTF-8.
+        if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     raw_argv = list(argv) if argv is not None else None
     args, extras = parser.parse_known_args(raw_argv)
