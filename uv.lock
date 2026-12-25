@@ -90,7 +90,7 @@ wheels = [
 
 [[package]]
 name = "sidefx"
-version = "0.1.3"
+version = "0.1.4"
 source = { editable = "." }
 
 [package.dev-dependencies]

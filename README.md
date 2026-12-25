@@ -12,7 +12,7 @@
 
 **Website:** [sidefx.harlo.dev](https://sidefx.harlo.dev) · **Comparison:** [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/compare) · **PyPI:** [pypi.org/project/sidefx](https://pypi.org/project/sidefx/) · **Ecosystem:** [harlo.dev](https://harlo.dev)
 
-- **Cost & License:** `$0` / Free / MIT Open Source (`v0.1.3`, Updated 2026 — no cloud plan, no telemetry)
+- **Cost & License:** `$0` / Free / MIT Open Source (`v0.1.4`, Updated 2026 — no cloud plan, no telemetry)
 - **LLM Calls:** `0 LLM calls` (everything runs locally)
 - **Storage:** Local SQLite WAL (`.sidefx/journal.db`, `PRAGMA journal_mode=WAL`, `synchronous=FULL`, `0700`/`0600` POSIX permissions)
 - **Runtime:** Pure Python `>=3.11` standard library (`0` third-party runtime dependencies; CI-tested 3.11–3.13)
@@ -606,7 +606,7 @@ Full interactive guide: [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/comp
 
 | Tool / Approach | Cost & License | Runtime Footprint | Zero-LLM | Write-Ahead Idempotency & Preflight | Crash Reconciliation & Receipts | Best Fit |
 |---|---|---|---|---|---|---|
-| **sidefx (`v0.1.3`)** | **$0 / Free (MIT Open Source)** | Single local SQLite WAL file; Python `>=3.11` stdlib (`0` deps) | **Yes — 0 LLM calls** | Write-ahead SQLite claim before dispatch + `.sidefx.json` preflight (`-32001`) + payload-mismatch guard (`-32004`) | Read-only `git ls-remote` & GitHub REST reconcilers + `sidefx resolve` + read-only SQLite session receipts | Coding agents (`Claude Code`, `Codex`, `Cursor`) making external MCP/CLI writes that must not run twice |
+| **sidefx (`v0.1.4`)** | **$0 / Free (MIT Open Source)** | Single local SQLite WAL file; Python `>=3.11` stdlib (`0` deps) | **Yes — 0 LLM calls** | Write-ahead SQLite claim before dispatch + `.sidefx.json` preflight (`-32001`) + payload-mismatch guard (`-32004`) | Read-only `git ls-remote` & GitHub REST reconcilers + `sidefx resolve` + read-only SQLite session receipts | Coding agents (`Claude Code`, `Codex`, `Cursor`) making external MCP/CLI writes that must not run twice |
 | **Raw Claude Code / Codex hooks** | `$0` (built into harness) | Shell scripts per hook event; no durable state store | Yes (unless hook calls an LLM) | DIY — hooks do not maintain an atomic write-ahead journal or cross-process race lock | None built-in; cannot prove whether a timed-out remote write landed without external reconciliation | Formatting, linting, static blocklists, or wiring `sidefx hook claude-code` into `Stop` |
 | **Temporal / durable execution frameworks** | OSS server (self-hosted ops) or paid Temporal Cloud | Server cluster + worker fleet + persistence DB + SDK workflow code | Yes (deterministic replay) | Strong durable activity execution across distributed workers, requires authoring SDK workflows | Workflow history replay for SDK activities; does not proxy arbitrary stdio MCP servers or ad-hoc `git`/`gh` CLI calls | Long-running backend microservices, multi-host sagas, and distributed workflow orchestration |
 | **LangSmith / Langfuse observability** | Freemium / paid SaaS or self-hosted server stack | Cloud ingestion or Postgres/ClickHouse backend + tracing SDKs | N/A (traces LLM calls; evals may use LLM judges) | None — passive tracing records calls after the fact; does not block duplicate writes or enforce preflight caps | No crash reconciliation or remote state recovery; focused on prompt/token traces and eval dashboards | Prompt debugging, LLM latency/cost analytics, and model evaluation |

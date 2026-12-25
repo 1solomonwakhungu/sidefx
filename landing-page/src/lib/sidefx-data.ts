@@ -4,8 +4,8 @@ import type { KpiMetric } from "@/components/tonal/kpi-grid";
 import type { AccordionItemData } from "@/components/tonal/accordion";
 
 export const SITE_META = {
-  version: "v0.1.3",
-  semver: "0.1.3",
+  version: "v0.1.4",
+  semver: "0.1.4",
   license: "MIT",
   updatedYear: "2026",
   dateModified: "2026-12-25",
@@ -109,7 +109,7 @@ export const SPEC_TABLE_ROWS: SpecTableRow[] = [
   },
   {
     attribute: "Release & Freshness",
-    specification: "v0.1.3 · Updated 2026 · Published on PyPI & GitHub",
+    specification: "v0.1.4 · Updated 2026 · Published on PyPI & GitHub",
     details:
       "Canonical docs at sidefx.harlo.dev, package on pypi.org/project/sidefx, source on github.com/1solomonwakhungu/sidefx.",
   },
@@ -128,7 +128,7 @@ export interface ComparisonRow {
 
 export const COMPARISON_ROWS: ComparisonRow[] = [
   {
-    tool: "sidefx (v0.1.3)",
+    tool: "sidefx (v0.1.4)",
     highlight: true,
     cost: "$0 / Free (MIT Open Source)",
     footprint: "Single local SQLite WAL file; Python >= 3.11 stdlib (0 runtime deps)",
