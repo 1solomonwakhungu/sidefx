@@ -29,7 +29,7 @@ _CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f\s]")
 _DISALLOWED_EMAIL_CHARS = frozenset(",;\\()\"'")
 _DISALLOWED_EMAIL_LOCAL_CHARS = frozenset("/?#:")
 _NAMESPACE_SEPARATORS = ("__", ".", ":", "/")
-_COMPOUND_CONNECTORS = ("and_", "or_", "then_")
+_COMPOUND_CONNECTOR_RE = re.compile(r"(?:^|_)(?:and|or|then)_")
 _COMPOUND_DIRECT_MUTATE_VERBS = ("write", "replace", "modify")
 _EXTRA_COMPOUND_MUTATE_VERBS = frozenset(
     {
@@ -45,15 +45,23 @@ _EXTRA_COMPOUND_MUTATE_VERBS = frozenset(
         "archive",
         "book",
         "cancel",
+        "clear",
+        "install",
+        "mark",
         "move",
+        "purge",
         "rename",
+        "save",
         "set",
+        "store",
         "submit",
     }
 )
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _PATH_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\])")
-_BRANCH_ARG_RE = re.compile(r"(?:branch|ref|refs|refspec)(?:\[\d+\])?$", re.IGNORECASE)
+_BRANCH_ARG_RE = re.compile(
+    r"(?:branch(?:es|_?name)?|(?:^|[^a-z])(?:base|refs?|refspecs?))(?:\[\d+\])?$", re.IGNORECASE
+)
 _LEADING_SLASHES_RE = re.compile(r"^/+")
 
 
@@ -172,7 +180,7 @@ def _classify_by_prefixes(
         if best_mutate_len >= best_read_len:
             return ToolKind.MUTATE
         # Guard against compound names like `fetch_and_send_email`, `get_or_create_user`,
-        # `find_and_replace`, `fetch_then_delete`, `read_modify_write`, `read_write_file`.
+        # `find_and_replace`, `find_one_and_update`, `read_modify_write`, `read_write_file`.
         rest = lower_name[best_read_len:]
         mutate_verbs = (
             frozenset(p.rstrip("_") for p in mutate_prefixes_lower if p.rstrip("_"))
@@ -180,8 +188,8 @@ def _classify_by_prefixes(
         )
         if _matches_verb_token(rest, frozenset(_COMPOUND_DIRECT_MUTATE_VERBS)):
             return ToolKind.MUTATE
-        for conn in _COMPOUND_CONNECTORS:
-            if rest.startswith(conn) and _matches_verb_token(rest[len(conn) :], mutate_verbs):
+        for clause in _COMPOUND_CONNECTOR_RE.split(rest)[1:]:
+            if _matches_verb_token(clause, mutate_verbs):
                 return ToolKind.MUTATE
         return ToolKind.READ
 
@@ -193,11 +201,21 @@ def _snake_case(name: str) -> str:
     return _CAMEL_BOUNDARY_RE.sub("_", name).replace("-", "_").lower()
 
 
-def _classify_name(name: str, tools_cfg: ToolClassificationConfig) -> ToolKind | None:
-    kinds = {_classify_by_prefixes(form, tools_cfg) for form in (name.lower(), _snake_case(name))}
-    if ToolKind.MUTATE in kinds:
-        return ToolKind.MUTATE
-    return ToolKind.READ if ToolKind.READ in kinds else None
+def _classify_name(
+    name: str, tools_cfg: ToolClassificationConfig, *, has_namespace: bool = False
+) -> ToolKind | None:
+    exact = _classify_by_prefixes(name.lower(), tools_cfg)
+    snake = _snake_case(name)
+    if exact is not None or snake == name.lower():
+        return exact
+    kind = _classify_by_prefixes(snake, tools_cfg)
+    # A wrong READ lets a retry write twice, so a respelled name counts as a read only when
+    # nothing in it hints at a second action (`findOneAndX`, `showNotification`, `read-db__run`).
+    if kind == ToolKind.READ and (
+        has_namespace or snake.startswith("show_") or _COMPOUND_CONNECTOR_RE.search(snake)
+    ):
+        return None
+    return kind
 
 
 def classify_tool(
@@ -261,8 +279,8 @@ def classify_known_tool(
 
     # 3. Prefix rules on both full name and namespace suffix (e.g. `search_api.delete_index`);
     #    mutate wins across both so a read-prefixed namespace cannot mask a mutating action.
-    full_kind = _classify_name(tool_name, tools_cfg)
     suffix = _unqualified_tool_suffix(tool_name)
+    full_kind = _classify_name(tool_name, tools_cfg, has_namespace=suffix is not None)
     suffix_kind = _classify_name(suffix, tools_cfg) if suffix is not None else None
     if full_kind == ToolKind.MUTATE or suffix_kind == ToolKind.MUTATE:
         return ToolKind.MUTATE
@@ -633,11 +651,11 @@ def _format_violation_message(base: str, rule_reason: str | None) -> str:
 
 
 def _branch_spellings(arg_path: str, value: str) -> list[str]:
-    """Return the branch names that git would read from a branch or refspec argument."""
+    """Return the branch that git would write to for a branch or refspec argument."""
     if _BRANCH_ARG_RE.search(arg_path) is None:
         return []
-    names = value.lstrip("+").split(":")
-    return [re.sub(r"^(?:refs/)?heads/", "", name.strip()) for name in names]
+    destination = value.lstrip("+").rsplit(":", 1)[-1].strip()
+    return [re.sub(r"^(?:refs/)?heads/", "", destination)]
 
 
 def _evaluate_rule_value(

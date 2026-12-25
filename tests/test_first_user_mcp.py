@@ -308,6 +308,13 @@ def test_unknown_outcome_with_a_random_id_names_the_id_to_repeat(tmp_path: Path)
         ("search_and_book_flight", ToolKind.MUTATE),
         ("read_and_archive_email", ToolKind.MUTATE),
         ("get_name_and_email", ToolKind.READ),
+        ("findOneAndUpdate", ToolKind.MUTATE),
+        ("find-one-and-update", ToolKind.MUTATE),
+        ("find_one_and_update", ToolKind.MUTATE),
+        ("fetchEmailAndArchive", ToolKind.MUTATE),
+        ("getOrStartSession", ToolKind.MUTATE),
+        ("showNotification", ToolKind.MUTATE),
+        ("read-only-db__run_sql", ToolKind.MUTATE),
     ],
 )
 def test_common_tool_name_styles_are_classified(name: str, kind: ToolKind) -> None:
@@ -343,7 +350,7 @@ def test_denied_branch_is_denied_in_every_git_spelling(branch: str) -> None:
     assert result.allowed is False
 
 
-@pytest.mark.parametrize("branch", ["feature/main", "main-fix", "HEAD:feature", "refs/tags/v1"])
+@pytest.mark.parametrize("branch", ["feature/main", "main:hotfix", "HEAD:feature", "refs/tags/v1"])
 def test_other_branches_still_pass(branch: str) -> None:
     result = evaluate_preflight("push_branch", {"branch": branch}, parse_config(_BRANCH_RULES))
     assert result.allowed is True
@@ -366,6 +373,11 @@ def test_rule_accepts_the_tool_name_claude_code_shows() -> None:
         "Max retries exceeded with url: /hook?token=hunter2-x&n=1",
         '"api_key": "hunter2-x"',
         "client_secret=hunter2-x",
+        'password: "hunter2-x"',
+        "host=db user=app password='hunter2-x'",
+        "Server=db;Uid=sa;Pwd=hunter2-x;",
+        "AccountName=a;AccountKey=hunter2-x==",
+        "access_token: hunter2-x",
     ],
 )
 def test_common_secret_shapes_are_redacted(text: str) -> None:
@@ -380,6 +392,8 @@ def test_common_secret_shapes_are_redacted(text: str) -> None:
         "monkey: banana",
         "the password is required",
         "npm:left-pad@1.3.0",
+        '{"nextPageToken":"abc"}',
+        "GET /search?key=PROJ-12",
     ],
 )
 def test_ordinary_text_is_not_redacted(text: str) -> None:
