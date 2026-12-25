@@ -7,16 +7,24 @@ import io
 import itertools
 import json
 import os
+import shlex
 import sqlite3
 import sys
-from contextlib import redirect_stderr, suppress
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
 from sidefx.config import ConfigError, SidefxConfig, load_config
-from sidefx.journal import ActionRecord, ActionStatus, Journal, JournalError, resolve_db_path
+from sidefx.journal import (
+    ActionRecord,
+    ActionStatus,
+    Journal,
+    JournalError,
+    Surface,
+    resolve_db_path,
+)
 from sidefx.receipt import ReceiptData, load_receipt_data, render_receipt_markdown
 from sidefx.reconcilers.base import sanitize_text
 from sidefx.session import (
@@ -103,16 +111,24 @@ def _drop_older_rows(data: ReceiptData, started_at: str | None) -> ReceiptData:
 def _count_other_session_writes(
     db_path: Path, *, data: ReceiptData | None, started_at: str | None
 ) -> int:
-    """Count settled writes since ``started_at`` that the receipt does not list."""
+    """Count MCP writes that a proxy from before ``started_at`` filed under its old session.
+
+    A proxy keeps running through ``/clear`` and keeps its session ID. Only sessions that
+    already had rows count, so writes of a new parallel session are not mentioned here.
+    """
     if started_at is None:
         return 0
     shown = {(r.actor, r.target, r.action_id) for r in data.actions} if data is not None else set()
     with Journal.open_readonly(db_path) as journal:
-        rows = journal.list_actions(status=(ActionStatus.CONFIRMED, ActionStatus.RECONCILED))
+        rows = journal.list_actions(surface=Surface.MCP)
+    older_sessions = {r.session_id for r in rows if r.created_at < started_at}
     return sum(
         1
         for r in rows
-        if r.updated_at >= started_at and (r.actor, r.target, r.action_id) not in shown
+        if r.session_id in older_sessions
+        and r.status in (ActionStatus.CONFIRMED, ActionStatus.RECONCILED)
+        and r.updated_at >= started_at
+        and (r.actor, r.target, r.action_id) not in shown
     )
 
 
@@ -155,9 +171,9 @@ def format_claude_code_stop_message(
     )
     if other_session_writes:
         note = (
-            f"sidefx: {other_session_writes} more write(s) since this session started are "
-            "recorded under another session ID (for example by an MCP proxy started before "
-            "`/clear`). Run `sidefx report --all` to see them."
+            f"sidefx: {other_session_writes} more MCP write(s) since this session started are "
+            "recorded under an earlier session ID, as happens when the MCP proxy keeps running "
+            "through `/clear`. Run `sidefx report --all` to see them."
         )
         receipt_md = f"{receipt_md}\n\n{note}" if receipt_md else note
 
@@ -248,16 +264,26 @@ def run_claude_code_stop_hook(
     except (ValueError, OSError) as exc:
         return _broken_setup_message(str(exc))
 
+    # `exists()` raises when the folder itself is closed to this user.
+    try:
+        journal_exists = db_path.exists()
+    except OSError as exc:
+        return _broken_setup_message(str(exc))
+
     project_raw = os.environ.get("CLAUDE_PROJECT_DIR", "").strip()
-    if db_path_override is None and not db_path.exists() and project_raw:
+    from_project = False
+    if db_path_override is None and not journal_exists and project_raw:
         # Claude moved into a worktree or nested repository; writers used the project's journal.
         project_dir = Path(project_raw)
-        with suppress(ConfigError, ValueError, OSError):
+        try:
             if config_path_override is None:
                 effective_config = load_config(cwd=project_dir)
             db_path = resolve_db_path(config=effective_config, cwd=project_dir)
+            from_project = journal_exists = db_path.exists()
+        except (ConfigError, ValueError, OSError) as exc:
+            return _broken_setup_message(str(exc))
 
-    if not db_path.exists():
+    if not journal_exists:
         return config_error
 
     started_at = _claude_session_started_at(payload)
@@ -328,6 +354,12 @@ def run_claude_code_stop_hook(
         journal_unresolved=journal_unresolved,
         other_session_writes=other_session_writes,
     )
+    if from_project:
+        db_flag = f"--db {shlex.quote(str(db_path))}"
+        message += (
+            "\n\nThis folder does not use that journal by itself. Add "
+            f"`{sanitize_text(db_flag)}` to the sidefx commands above."
+        )
     if config_error is not None:
         message = f"{config_error['systemMessage']}\n\n{message}"
     return {"systemMessage": message}

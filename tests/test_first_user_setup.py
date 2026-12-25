@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -82,9 +83,13 @@ def test_hook_mentions_writes_a_running_proxy_filed_under_the_previous_session(
     tmp_path: Path,
 ) -> None:
     repo = _repo(tmp_path / "repo")
-    _write(repo / ".sidefx/journal.db", "before-clear", "a1")
-    message = _hook(repo, "after-clear", _transcript(tmp_path, "2020-01-01T00:00:00.000Z"))
-    assert "1 more write(s)" in message
+    db = repo / ".sidefx/journal.db"
+    _write(db, "before-clear", "a1")
+    started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    _write(db, "before-clear", "a2")
+    _write(db, "parallel-session", "a3")
+    message = _hook(repo, "after-clear", _transcript(tmp_path, started))
+    assert "1 more MCP write(s)" in message
     assert "sidefx report --all" in message
     assert _hook(repo, "after-clear", _transcript(tmp_path, "2099-01-01T00:00:00.000Z")) == ""
 
@@ -98,7 +103,12 @@ def test_hook_finds_the_project_journal_from_a_worktree(
     (worktree / ".git").write_text("gitdir: ../repo/.git/worktrees/w\n")
     _write(repo / ".sidefx/journal.db", "s", "lost-1", status="unknown")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
-    assert "lost-1" in _hook(worktree)
+    message = _hook(worktree)
+    assert "lost-1" in message
+    # A plain `sidefx reconcile` here would look at the worktree's own, empty journal.
+    assert f"--db {repo / '.sidefx/journal.db'}" in message
+    (repo / ".sidefx.json").write_text("{ broken")
+    assert ".sidefx.json" in _hook(worktree)
 
 
 def test_hook_reports_a_journal_it_cannot_read(tmp_path: Path) -> None:
@@ -108,6 +118,17 @@ def test_hook_reports_a_journal_it_cannot_read(tmp_path: Path) -> None:
     message = _hook(repo)
     assert "writes may be missing here" in message
     assert "sidefx doctor" in message
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")
+def test_hook_reports_a_journal_folder_it_cannot_open(tmp_path: Path) -> None:
+    folder = tmp_path / ".sidefx"
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        assert "writes may be missing here" in _hook(tmp_path)
+    finally:
+        folder.chmod(0o700)
 
 
 def test_hook_reports_a_broken_config_and_still_lists_unresolved_writes(tmp_path: Path) -> None:
@@ -226,7 +247,9 @@ def test_doctor_knows_the_hook_that_comes_with_the_plugin(tmp_path: Path) -> Non
     settings.parent.mkdir()
     settings.write_text('{"enabledPlugins": {"sidefx@sidefx": true}}')
     assert _check(run_doctor(cwd=tmp_path), "claude_code_hook")["status"] == "ok"
-    settings.write_text('{"enabledPlugins": {"sidefx@sidefx": false}}')
+    project = tmp_path / ".claude/settings.local.json"
+    project.parent.mkdir()
+    project.write_text('{"enabledPlugins": {"sidefx@sidefx": false}}')
     assert _check(run_doctor(cwd=tmp_path), "claude_code_hook")["status"] == "warn"
 
 
@@ -258,6 +281,27 @@ def test_init_from_uvx_writes_a_hook_that_can_run(
     assert '"uvx sidefx hook claude-code"' in settings.read_text()
     _, modified = merge_claude_code_settings(settings)
     assert modified is False
+    # Repairs the entry that earlier releases wrote.
+    settings.write_text(settings.read_text().replace("uvx sidefx", "sidefx"))
+    assert main(["init", "--claude-code", "--write"]) == 0
+    assert settings.read_text().count("uvx sidefx hook claude-code") == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "temporary"),
+    [
+        ("/Users/a/.cache/uv/archive-v0/Xy_12/bin/python", True),
+        ("/Users/a/Library/Caches/pipx/0a1b/bin/python", True),
+        ("/Users/a/.local/pipx/.cache/0a1b/bin/python", True),
+        ("/Users/a/.local/share/uv/tools/sidefx/bin/python", False),
+        ("/Users/a/.local/pipx/venvs/sidefx/bin/python", False),
+        ("/Users/a/code/archive-v2/.venv/bin/python", False),
+    ],
+)
+def test_temporary_environments_are_told_from_installs(path: str, temporary: bool) -> None:
+    from sidefx.receipt import running_from_tool_cache
+
+    assert running_from_tool_cache(path) is temporary
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")

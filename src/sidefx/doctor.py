@@ -331,6 +331,7 @@ def _check_claude_code_hook(
 
     checked_paths: list[str] = []
     legacy_found: tuple[Path, str] | None = None
+    plugin_votes: list[tuple[bool, int, Any, Path]] = []
 
     for cand in candidates:
         checked_paths.append(str(cand))
@@ -372,15 +373,13 @@ def _check_claude_code_hook(
             )
 
         plugins = parsed.get("enabledPlugins")
-        if isinstance(plugins, dict) and any(
-            on is True and str(name).split("@")[0] == "sidefx" for name, on in plugins.items()
-        ):
-            return DoctorCheck(
-                name="claude_code_hook",
-                status="ok",
-                summary=f"Claude Code Stop hook comes from the sidefx plugin enabled in {cand}",
-                details={"checked": checked_paths, "path": str(cand), "plugin": True},
-            )
+        if isinstance(plugins, dict):
+            for name, enabled in plugins.items():
+                if str(name).split("@")[0] == "sidefx":
+                    # The project's settings.local.json outranks its settings.json; both
+                    # outrank the settings in the home folder.
+                    in_project = cand.is_relative_to(cwd)
+                    plugin_votes.append((in_project, cand.name.count(".local"), enabled, cand))
 
         commands = _extract_stop_commands(parsed)
         for cmd in commands:
@@ -397,6 +396,18 @@ def _check_claude_code_hook(
                 )
             if "sidefx" in cmd and "report" in cmd and legacy_found is None:
                 legacy_found = (cand, cmd)
+
+    if plugin_votes:
+        _, _, enabled, plugin_path = max(plugin_votes, key=lambda vote: vote[:2])
+        if enabled is True:
+            return DoctorCheck(
+                name="claude_code_hook",
+                status="ok",
+                summary=(
+                    f"Claude Code Stop hook comes from the sidefx plugin enabled in {plugin_path}"
+                ),
+                details={"checked": checked_paths, "path": str(plugin_path), "plugin": True},
+            )
 
     if legacy_found is not None:
         legacy_path, legacy_cmd = legacy_found

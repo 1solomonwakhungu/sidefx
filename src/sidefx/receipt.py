@@ -143,11 +143,17 @@ def load_receipt_data(
     )
 
 
+# uv: <cache>/archive-v0/<id>/bin/sidefx. pipx run: ~/.cache/pipx, ~/Library/Caches/pipx or
+# ~/.local/pipx/.cache.
+_TOOL_CACHE_PATTERN = (
+    r"/(?:archive|builds|environments)-v\d+/[^./][^/]*/(?:bin|Scripts)/"
+    r"|/(?:\.cache|Caches)/pipx/|/pipx/\.cache/"
+)
+
+
 def running_from_tool_cache(executable: str) -> bool:
     """Tell a permanent install from the throwaway environment of ``uvx`` or ``pipx run``."""
-    return (
-        re.search(r"/(archive|builds|environments)-v\d+/|/\.?cache/pipx/", executable) is not None
-    )
+    return re.search(_TOOL_CACHE_PATTERN, executable) is not None
 
 
 def find_installed_sidefx() -> str | None:
@@ -469,22 +475,19 @@ def _same_hook(existing: Any, command: str) -> bool:
     )
 
 
-def _stop_hook_already_present(stop_entries: list[Any], command: str) -> bool:
+def _find_stop_hook(stop_entries: list[Any], command: str) -> dict[str, Any] | None:
     for entry in stop_entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("type") == "command" and _same_hook(entry.get("command"), command):
-            return True
         nested = entry.get("hooks")
-        if isinstance(nested, list):
-            for hook in nested:
-                if (
-                    isinstance(hook, dict)
-                    and hook.get("type") == "command"
-                    and _same_hook(hook.get("command"), command)
-                ):
-                    return True
-    return False
+        for hook in (entry, *(nested if isinstance(nested, list) else ())):
+            if (
+                isinstance(hook, dict)
+                and hook.get("type") == "command"
+                and _same_hook(hook.get("command"), command)
+            ):
+                return hook
+    return None
 
 
 def merge_claude_code_settings(
@@ -540,19 +543,13 @@ def merge_claude_code_settings(
     elif not isinstance(stop_list, list):
         raise ConfigError(f"Expected 'hooks.Stop' to be a JSON list in {settings_path}")
 
-    if _stop_hook_already_present(stop_list, command):
+    present = _find_stop_hook(stop_list, command)
+    if present is None:
+        stop_list.append({"hooks": [{"type": "command", "command": command}]})
+    elif command.startswith("uvx ") and present["command"] != command:
+        present["command"] = command  # Without an install, plain `sidefx` cannot run.
+    else:
         return existing, False
-
-    stop_list.append(
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": command,
-                }
-            ]
-        }
-    )
 
     content = json.dumps(existing, indent=2) + "\n"
     write_target.parent.mkdir(parents=True, exist_ok=True)
