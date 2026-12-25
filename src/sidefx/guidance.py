@@ -83,6 +83,22 @@ def resolve_command(
     )
 
 
+def replay_command(
+    action_id: str,
+    *,
+    db_path: str | Path,
+    config_path: str | Path | None = None,
+    target: str | None = None,
+    actor: str | None = None,
+) -> str:
+    """Shell command that answers a wrapped command from the row of a one-time ID."""
+    return (
+        f"sidefx wrap{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
+        f"{_option('--actor', actor)} -- <same command>"
+    )
+
+
 def outcome_unknown_next_steps(
     action_id: str,
     *,

@@ -742,6 +742,8 @@ def push_was_refused(argv: Sequence[str], stderr: str) -> bool:
     """Return True only when git's own output proves that a failed push changed nothing."""
     if any(tok == "--quiet" or re.fullmatch(r"-[a-zA-Z]*q[a-zA-Z]*", tok) for tok in argv):
         return False  # quiet pushes hide the refs that did land
+    if "--porcelain" in argv or re.search(r"RPC failed|remote end hung up", stderr):
+        return False  # the ref lines are on stdout, or the reply was lost after sending
     statuses = _PUSH_REF_STATUS_RE.findall(stderr)
     if statuses:
         return all(

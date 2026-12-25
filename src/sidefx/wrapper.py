@@ -19,6 +19,7 @@ import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -730,14 +731,14 @@ def _derive_gh_auto_context(
     *,
     session_id: str,
     cwd: Path,
-    comment_head_sha: bool = False,
+    commit: str | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Derive ``(action_id, extra_payload_fields)`` for safe ``gh`` writes, or ``None``.
 
     Falls back to ``None`` (caller generates a random ID) when content is dynamic or
     unhashable (``--fill``/``-f``, ``--web``, ``--editor``, ``--body-file -`` stdin,
     unreadable ``--body-file``, or ``gh pr create`` without ``--head`` outside a valid git HEAD).
-    ``comment_head_sha`` rebuilds the ID that releases up to 0.1.2 gave ``gh pr comment``.
+    ``commit`` derives the ID the command had when HEAD was at that commit.
     """
     if len(cmd) < 3:
         return None
@@ -811,10 +812,7 @@ def _derive_gh_auto_context(
         if not branch and not head_sha:
             return None
         extra["pr_head_branch"] = branch
-        # `gh pr comment` finds the PR by branch, so a new local commit does not change what a
-        # retry writes. `gh pr create` publishes the commit itself.
-        if sub2 == "create" or comment_head_sha or not branch:
-            extra["pr_head_sha"] = head_sha
+        extra["pr_head_sha"] = commit or head_sha
 
     encoded = json.dumps(
         ["sidefx-cli-gh-v2", session_id, norm, extra],
@@ -823,6 +821,42 @@ def _derive_gh_auto_context(
         ensure_ascii=True,
     ).encode("ascii")
     return f"gh-{sub1}-{sub2}-{hashlib.sha256(encoded).hexdigest()[:16]}", extra
+
+
+def _find_comment_from_before_commit(
+    journal: Journal,
+    cmd: Sequence[str],
+    current: tuple[str, dict[str, Any]],
+    *,
+    session_id: str,
+    actor: str,
+    cwd: Path,
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the ID of the same ``gh pr comment`` from an earlier commit if this is its retry.
+
+    After a new commit the same comment is a new one ("/retest"), unless the earlier attempt is
+    unresolved, or was only reconciled after HEAD moved here.
+    """
+    if cmd[2].lower() != "comment" or "pr_head_sha" not in current[1]:
+        return None
+    if journal.list_actions(actor=actor, action_id=current[0]):
+        return None
+    log = _run_git(["log", "-g", "-n", "50", "--date=unix", "--format=%H %gd", "HEAD"], cwd=cwd)
+    entries = re.findall(r"^([0-9a-f]+) .*@\{(\d+)\}$", log.stdout, re.MULTILINE) if log else []
+    here_since = 0
+    while entries and entries[0][0] == current[1]["pr_head_sha"]:
+        here_since = int(entries.pop(0)[1])
+    for commit in dict.fromkeys(sha for sha, _ in entries):
+        earlier = _derive_gh_auto_context(cmd, session_id=session_id, cwd=cwd, commit=commit)
+        if earlier is None:
+            return None
+        for row in journal.list_actions(actor=actor, action_id=earlier[0]):
+            if row.status in (ActionStatus.PENDING, ActionStatus.UNKNOWN) or (
+                row.status == ActionStatus.RECONCILED
+                and datetime.fromisoformat(row.updated_at).timestamp() >= here_since
+            ):
+                return earlier
+    return None
 
 
 def _git_push_has_set_upstream(cmd: Sequence[str]) -> bool:
@@ -991,16 +1025,30 @@ def _curl_file_digests(argv: Sequence[str], *, cwd: Path) -> list[str]:
     return digests
 
 
-def _curl_may_send_again(argv: Sequence[str]) -> bool:
-    """Return True when curl may contact a second host or repeat a request it already sent."""
-    options = list(_curl_options(argv))
+def _curl_only_reads(options: Sequence[tuple[str, str]]) -> bool:
+    names = {option for option, _ in options}
+    if names & {"next", "config"}:
+        return False  # a later request, or the config file, may write
+    methods = [value.upper() for option, value in options if option == "request"]
+    if methods:
+        return methods[-1] in ("GET", "HEAD", "OPTIONS")
+    return "get" in names or not names & _CURL_BODY_OPTIONS
+
+
+def _curl_has_several_requests(options: Sequence[tuple[str, str]]) -> bool:
+    names = [option for option, _ in options]
     urls = [value for option, value in options if option == "url"]
-    globbing = not any(option == "globoff" for option, _ in options)
-    return (
-        len(urls) > 1
-        or (globbing and any(char in url for url in urls for char in "{["))
+    globbing = "globoff" not in names and any(char in url for url in urls for char in "{[")
+    return len(urls) > 1 or globbing or "next" in names
+
+
+def _curl_may_send_again(argv: Sequence[str]) -> bool:
+    """Return True when curl may have sent a write before the request that failed."""
+    options = list(_curl_options(argv))
+    return not _curl_only_reads(options) and (
+        _curl_has_several_requests(options)
         or any(
-            option in ("location", "location-trusted", "next", "config")
+            option in ("location", "location-trusted", "config")
             or (option == "retry" and value != "0")
             for option, value in options
         )
@@ -1018,7 +1066,8 @@ def _curl_visible_status(
     formats = [value for option, value in options if option == "write-out"]
     if not formats:
         return None
-    parts = re.split(r"(%\{[^}]*\})", formats[-1].replace("\\n", "\n").rstrip())
+    text = formats[-1].replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
+    parts = re.split(r"(%\{[^}]*\})", text.rstrip())
     if sum(part in _CURL_STATUS_VARIABLES for part in parts) != 1:
         return None
     pattern = "".join(
@@ -1042,13 +1091,12 @@ def _curl_unproven_write(argv: Sequence[str], stdout: str, stderr: str) -> str |
     """
     options = list(_curl_options(argv))
     names = {option for option, _ in options}
-    methods = [value.upper() for option, value in options if option == "request"]
-    if methods:
-        method = methods[-1]
-    else:
-        method = "POST" if names & _CURL_BODY_OPTIONS and "get" not in names else "GET"
-    if method in ("GET", "HEAD", "OPTIONS"):
+    if "config" not in names and _curl_only_reads(options):
         return None
+    if _curl_has_several_requests(options) and "fail-early" not in names:
+        return (
+            "with several URLs its exit code covers only the last one, unless --fail-early is set"
+        )
     status = _curl_visible_status(options, stdout, stderr)
     if status is not None:
         return None if status.startswith("2") else f"the server answered HTTP {status}"
@@ -1357,6 +1405,28 @@ def _extract_result_ref(plan: _CommandPlan, stdout: str) -> tuple[str | None, bo
     return None, True
 
 
+# A command's stderr also names options (`[--timeout TIMEOUT]`, "timeout=30s"). Only wording that
+# reports a timeout counts.
+_TIMEOUT_EVENT_RE = re.compile(
+    r"\b[A-Za-z]*Time[Oo]ut(?:Error|Exception|Expired)\b"
+    r"|\b(?:Read|Write|Request|Socket)Timeout\b"
+    r"|(?i:\b(?:i/o|gateway|read|write|request|response|connection|socket|network|operation)"
+    r"[ ]time-?out\b(?!\s*[=:(]?\s*\d))"
+    r"|(?i:\btime-?out (?:was )?"
+    r"(?:exceeded|expired|reached|occurred|while|after|waiting|awaiting)\b)"
+    r"|(?i:\btimeout of \d+ ?m?s exceeded\b)"
+    r"|(?i:\b(?:error|failed|fatal):\s*time-?out\s*$)",
+    re.MULTILINE,
+)
+
+
+def _reports_lost_reply(stderr: str) -> bool:
+    tail = stderr[-_STDERR_TAIL_CHARS:]
+    return _TIMEOUT_EVENT_RE.search(tail) is not None or _is_ambiguous_error_text(
+        re.sub(r"(?i)(?<![a-z])[a-z_-]*time[\s-]?out", "", tail)
+    )
+
+
 def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int, stderr: str = "") -> bool:
     """Decide whether a non-zero exit could have occurred AFTER a remote side effect landed.
 
@@ -1388,9 +1458,7 @@ def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int, stderr: str 
         if returncode not in _CURL_PRE_CONNECT_EXIT_CODES:
             return True
         return returncode != _CURL_USAGE_EXIT_CODE and _curl_may_send_again(plan.exec_argv)
-    return returncode == _CURL_TIMEOUT_EXIT_CODE or _is_ambiguous_error_text(
-        stderr[-_STDERR_TAIL_CHARS:]
-    )
+    return returncode == _CURL_TIMEOUT_EXIT_CODE or _reports_lost_reply(stderr)
 
 
 def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> bool:
@@ -1411,10 +1479,12 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
     if os.name == "posix":
         _signal_group(proc, signal.SIGTERM)
         deadline = time.monotonic() + _TERM_GRACE_SECONDS
-        while proc.poll() is None and time.monotonic() < deadline:
+        # A shell dies at once; the program it was running still gets its time.
+        while time.monotonic() < deadline and (proc.poll() is None or _signal_group(proc, 0)):
             # Keep reading, so a child that logs its cleanup never blocks on a full pipe.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.communicate(timeout=0.05)
+                time.sleep(0.02)
         # ALWAYS send SIGKILL to the process group even if the leader already exited
         # so any SIGTERM-ignoring grandchildren are terminated.
         _signal_group(proc, signal.SIGKILL)
@@ -1582,15 +1652,20 @@ def _find_recorded_plan(
 
 
 def _overwrites_unseen_commits(
-    journal: Journal, spec: GitPushSpec, *, session_id: str, actor: str
+    journal: Journal, spec: GitPushSpec, argv: Sequence[str], *, session_id: str, actor: str
 ) -> bool:
     """Return True if repeating this forced push would drop commits that sidefx did not push.
 
     Fine: the ref is gone, it is an ancestor of the pushed commit, or it is at a commit that a
-    recorded push put there (force-pushing A, then B, then A again).
+    recorded push put there (force-pushing A, then B, then A again), or the command itself names
+    that commit in ``--force-with-lease=<ref>:<sha>``.
     """
     if not spec.is_force or spec.is_delete or spec.before_sha is None or not spec.expected_sha:
         return False
+    for tok in argv:
+        lease = re.fullmatch(r"--force-with-lease=[^:]+:([0-9a-fA-F]{7,64})", tok)
+        if lease and spec.before_sha.startswith(lease.group(1).lower()):
+            return False
     ancestry = _run_git(
         ["merge-base", "--is-ancestor", spec.before_sha, spec.expected_sha], cwd=Path(spec.cwd)
     )
@@ -1717,12 +1792,12 @@ def wrap_command(
         gh_auto = _derive_gh_auto_context(cmd, session_id=session_id, cwd=effective_cwd)
         derived_id: str | None = None
         if gh_auto is not None:
-            old_auto = _derive_gh_auto_context(
-                cmd, session_id=session_id, cwd=effective_cwd, comment_head_sha=True
+            derived_id, gh_extra_payload = (
+                _find_comment_from_before_commit(
+                    journal, cmd, gh_auto, session_id=session_id, actor=actor, cwd=effective_cwd
+                )
+                or gh_auto
             )
-            if old_auto is not None and journal.list_actions(actor=actor, action_id=old_auto[0]):
-                gh_auto = old_auto
-            derived_id, gh_extra_payload = gh_auto
             auto_gh_id = True
         elif pre_push_spec is not None:
             derived_id = _derive_git_push_action_id(pre_push_spec, session_id=session_id)
@@ -1842,7 +1917,9 @@ def wrap_command(
                 error=msg,
             )
 
-        if _overwrites_unseen_commits(journal, pre_push_spec, session_id=session_id, actor=actor):
+        if _overwrites_unseen_commits(
+            journal, pre_push_spec, cmd, session_id=session_id, actor=actor
+        ):
             done = begin_res.record
             return WrapResult(
                 exit_code=EXIT_OUTCOME_UNKNOWN,
@@ -2179,7 +2256,8 @@ def _run_unrecorded(
         stdout_bytes=out_bytes,
         stderr_bytes=err_bytes,
         error=f"The command {how_it_ended}" if err_kind is not None else None,
-        notice=f"sidefx: {flag} writes nothing, so this run was not recorded in the journal.",
+        notice=f"sidefx: with {flag} the command does not complete the write, so this run "
+        "was not recorded in the journal.",
     )
 
 

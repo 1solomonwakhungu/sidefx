@@ -182,7 +182,7 @@ def _check_journal(
     )
     gitignore_exists = (journal_dir / ".gitignore").is_file()
 
-    if db_path.exists():
+    if db_path.exists() or db_path.is_symlink():
         try:
             if db_path.is_symlink():
                 raise JournalError("it is a symlink, and sidefx only writes to a regular file")

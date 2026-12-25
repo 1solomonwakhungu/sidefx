@@ -214,6 +214,23 @@ def test_forced_push_is_not_repeated_over_new_commits(
     assert repo.remote("main") == theirs
 
 
+def test_lease_that_names_the_commit_may_overwrite_it(repo: Repo) -> None:
+    repo.git("commit", "-q", "--amend", "-m", "rewritten")
+    wanted = repo.git("rev-parse", "HEAD")
+    assert repo.wrap("push", "--force", "origin", "main") == 0
+    theirs = repo.someone_else_pushes("main")
+    assert repo.wrap("push", f"--force-with-lease=main:{theirs}", "origin", "main") == 0
+    assert repo.remote("main") == wanted
+
+
+def test_lost_reply_after_a_noisy_hook_is_not_a_refusal() -> None:
+    argv = ["git", "push", "origin", "main"]
+    noise = "fatal: not a git repository (or any of the parent directories): .git\n"
+    lost = "error: RPC failed; curl 52 Empty reply from server\n"
+    assert not git_push.push_was_refused(argv, noise + lost)
+    assert not git_push.push_was_refused([*argv, "--porcelain"], noise)
+
+
 def test_own_forced_pushes_can_alternate(repo: Repo) -> None:
     first = repo.git("rev-parse", "HEAD")
     repo.git("commit", "-q", "--amend", "-m", "variant b")
@@ -419,6 +436,7 @@ def test_curl_without_fail_flag_is_not_confirmed(
         (("-sSi",), 500, ActionStatus.UNKNOWN),
         (("-s", "-o", os.devnull, "-w", "%{http_code}"), 204, ActionStatus.CONFIRMED),
         (("-s", "-w", "\\n%{http_code} %{time_total}\\n"), 200, ActionStatus.CONFIRMED),
+        (("-s", "-w", "\\t%{http_code}\\t%{size_download}\\n"), 201, ActionStatus.CONFIRMED),
         (("-s", "-o", os.devnull, "-w", "%{http_code}"), 400, ActionStatus.UNKNOWN),
         (("-fsSi",), 302, ActionStatus.UNKNOWN),
     ],
@@ -449,13 +467,26 @@ def test_curl_that_already_sent_one_request_is_unknown(tmp_path: Path, web: Web)
     assert {row.status for row in rows(db)} == {ActionStatus.UNKNOWN}
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [(("-fsS",), ActionStatus.UNKNOWN), (("-fsS", "--fail-early"), ActionStatus.CONFIRMED)],
+)
+def test_curl_exit_code_covers_only_the_last_of_several_urls(
+    tmp_path: Path, web: Web, flags: tuple[str, ...], expected: ActionStatus
+) -> None:
+    db = tmp_path / "j.db"
+    assert wrap(db, "curl", *flags, "-d", "a=1", f"{web.url}/1", f"{web.url}/2") == 0
+    assert rows(db)[0].status == expected
+
+
 def test_curl_that_never_connected_is_failed(tmp_path: Path) -> None:
     db = tmp_path / "j.db"
+    assert wrap(db, "curl", "-fsSL", "--retry", "0", DEAD_URL) == 7
     assert wrap(db, "curl", "-fsS", "-d", "a=1", DEAD_URL) == 7
     bad_certificate = write_script(tmp_path / "bin" / "curl", "#!/bin/sh\nexit 60\n")
     url = "https://self-signed.example"
     assert wrap(db, str(bad_certificate), "-fsS", "-d", "a=1", url) == 60
-    assert [row.status for row in rows(db)] == [ActionStatus.FAILED] * 2
+    assert [row.status for row in rows(db)] == [ActionStatus.FAILED] * 3
 
 
 @pytest.mark.parametrize("form", [("-d", "@{}"), ("--data-binary", "@{}"), ("-F", "up=@{}")])
@@ -545,6 +576,12 @@ def writes(tmp_path: Path) -> int:
         "exit 28",
         "echo 'requests.exceptions.ReadTimeout: Read timed out.' >&2; exit 1",
         "echo 'Error: read ECONNRESET' >&2; echo '    at stack' >&2; exit 1",
+        "echo 'Post \"https://x\": net/http: timeout awaiting response headers' >&2; exit 1",
+        "echo 'AxiosError: timeout of 5000ms exceeded' >&2; exit 1",
+        "echo 'httpx.ReadTimeout' >&2; exit 1",
+        "echo 'HTTP 504 Gateway Timeout' >&2; exit 1",
+        "echo 'dial tcp 10.0.0.1:443: i/o timeout' >&2; exit 1",
+        "echo 'Error: request timeout' >&2; exit 1",
     ],
 )
 def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str) -> None:
@@ -556,8 +593,20 @@ def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str)
     assert writes(tmp_path) == 1
 
 
-def test_script_with_an_ordinary_error_can_be_repeated(tmp_path: Path) -> None:
-    command = script(tmp_path, "echo 'bad config' >&2; exit 3")
+@pytest.mark.parametrize(
+    "error",
+    [
+        "bad config",
+        "usage: publish.py [-h] [--timeout TIMEOUT] --config CONFIG\npublish.py: error: no config",
+        "Using defaults: region=eu, timeout=30s, retries=0\nerror: VERSION file is missing",
+        "TypeError: send() got an unexpected keyword argument 'timeout'",
+        "ValueError: invalid value for --timeout: abc",
+        "error: unknown field request_timeout in config.yml",
+        "connection timeout: 30s\nerror: VERSION file is missing",
+    ],
+)
+def test_script_with_an_ordinary_error_can_be_repeated(tmp_path: Path, error: str) -> None:
+    command = script(tmp_path, f"printf '%s\\n' {shlex.quote(error)} >&2; exit 3")
     for _ in range(2):
         assert wrap(tmp_path / "j.db", *command, options=("--action-id", "d1")) == 3
     assert writes(tmp_path) == 2
@@ -651,6 +700,24 @@ def test_resolve_tells_the_truth_about_one_time_ids(
     assert writes(tmp_path) == 1
 
 
+def test_printed_replay_names_the_same_journal_actor_and_target(
+    tmp_path: Path, web: Web, capfd: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "my journal.db"
+    web.status = 500
+    script_run = (("--actor", "bot", "--target", "my app"), script(tmp_path, "exit 28"))
+    hook = ("curl", "-sS", "-d", "a=1", f"{web.url}/hook?token=s3cr3t")
+    for options, command in (script_run, ((), hook)):
+        wrap(db, *command, options=options)
+        action_id = rows(db)[-1].action_id
+        assert main(["resolve", "--db", str(db), "--action-id", action_id, "--landed"]) == 0
+        replay = printed_commands(capfd.readouterr().out, "wrap")[0]
+        assert replay[-2:] == ["<same", "command>"]
+        assert main([*replay[1:-2], *command]) == 0
+    assert writes(tmp_path) == 1
+    assert len(web.posts) == 1
+
+
 def test_mistaken_not_landed_can_be_corrected(tmp_path: Path) -> None:
     db = tmp_path / "j.db"
     command = script(tmp_path, "exit 28")
@@ -742,6 +809,9 @@ def test_doctor_reports_damaged_and_symlinked_journals(
     link = tmp_path / "link.db"
     link.symlink_to(db)
     assert journal_status(link) == "fail"
+    dangling = tmp_path / "dangling.db"
+    dangling.symlink_to(tmp_path / "absent.db")
+    assert journal_status(dangling) == "fail"
 
     data = bytearray(db.read_bytes())
     data[-4096:] = b"\xa5" * 4096
@@ -794,9 +864,15 @@ def child_pid(log: Path) -> int:
     return int(re.findall(r"pid=(\d+)", log.read_text(encoding="utf-8"))[0])
 
 
-def test_child_gets_time_to_clean_up(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shell", [False, True])
+def test_child_gets_time_to_clean_up(tmp_path: Path, shell: bool) -> None:
     log = tmp_path / "child.log"
-    proc = spawn(tmp_path / "j.db", *trapping_child(log, 1.0))
+    command = trapping_child(log, 1.0)
+    if shell:
+        command = (
+            str(write_script(tmp_path / "run.sh", f"#!/bin/bash\n{shlex.join(command)}\ntrue\n")),
+        )
+    proc = spawn(tmp_path / "j.db", *command)
     wait_for(log, "pid=")
     proc.send_signal(signal.SIGINT)
     proc.communicate(timeout=20)
@@ -965,6 +1041,32 @@ def test_pr_comment_is_not_repeated_after_a_local_commit(
     hub.drop_reply.unlink()
     repo.commit("unrelated")
     assert hub.wrap(*command) == 0
+    assert len(hub.landed()) == 1
+
+
+def test_same_comment_after_a_new_commit_is_sent(
+    hub: Hub, repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(repo.work)
+    command = ("pr", "comment", "-R", "o/r", "--body", "/retest")
+    assert hub.wrap(*command) == 0
+    repo.commit("fix")
+    assert hub.wrap(*command) == 0
+    assert hub.wrap(*command) == 0, "without a new commit it is a repeat"
+    assert len(hub.landed()) == 2
+
+
+def test_pr_comment_stays_answered_after_it_was_reconciled(
+    hub: Hub, repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(repo.work)
+    command = ("pr", "comment", "-R", "o/r", "--body", "/retest")
+    hub.drop_reply.touch()
+    assert hub.wrap(*command) == 1
+    hub.drop_reply.unlink()
+    repo.commit("fix")
+    for _ in range(3):
+        assert hub.wrap(*command) == 0
     assert len(hub.landed()) == 1
 
 

@@ -13,9 +13,11 @@ import argparse
 import json
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 from sidefx.config import SidefxConfig, load_config
+from sidefx.guidance import replay_command
 from sidefx.journal import (
     ActionRecord,
     ActionStatus,
@@ -123,13 +125,20 @@ def _describe(record: ActionRecord) -> str:
     )
 
 
-def _landed_advice(record: ActionRecord) -> str:
+def _landed_advice(record: ActionRecord, db_path: Path, config_path: str | None) -> str:
     """Say what repeating the original call does now that it is recorded as landed."""
     action_id = record.action_id
     if _ONE_TIME_CLI_ID_RE.fullmatch(action_id):
+        replay = replay_command(
+            action_id,
+            db_path=db_path,
+            config_path=config_path,
+            target=record.target,
+            actor=record.actor,
+        )
         return (
             "Do not repeat the original command: it had a one-time ID, so it would run again. "
-            f"With `sidefx wrap --action-id {action_id} -- <same command>` it replays this result."
+            f"`{replay}` replays this result."
         )
     if _ONE_TIME_MCP_ID_RE.fullmatch(action_id):
         return (
@@ -269,7 +278,8 @@ def handle_resolve_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
 
     transition = f"{record.status.value} -> {updated.status.value}"
     if sub_args.landed:
-        text = f"Resolved {_describe(record)} as landed ({transition}). {_landed_advice(record)}"
+        advice = _landed_advice(record, db_path, sub_args.config_path)
+        text = f"Resolved {_describe(record)} as landed ({transition}). {advice}"
     else:
         text = (
             f"Resolved {_describe(record)} as not landed ({transition}). "
