@@ -892,9 +892,10 @@ class TestWrapCliAndEdgeCases:
                 action_id="race-wrap",
                 target="t",
             )
-            assert res.exit_code == 1
+            # Someone gave up on this attempt, but it succeeded: its own result wins.
+            assert res.exit_code == 0
             assert "important-stdout" in res.stdout
-            assert "concurrently" in (res.error or "")
+            assert res.status == ActionStatus.RECONCILED
 
             # If concurrently reconciled while command succeeded, exit code is 0!
             res_ok = wrap_command(

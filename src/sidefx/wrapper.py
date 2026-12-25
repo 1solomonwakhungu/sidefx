@@ -10,53 +10,71 @@ import math
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from sidefx._redact import redact_secrets_in_text as _redact_secrets_in_text
 from sidefx._redact import redact_url_for_display as _redact_url_for_display
 from sidefx.config import MAX_TIMEOUT_SECONDS, SidefxConfig, load_config
-from sidefx.guidance import outcome_unknown_cli_hint, payload_mismatch_message
+from sidefx.guidance import (
+    OUTCOME_UNKNOWN_BANNER,
+    outcome_unknown_cli_hint,
+    payload_mismatch_message,
+)
 from sidefx.journal import (
+    ActionRecord,
     ActionStatus,
     BeginDecision,
     InvalidStateTransitionError,
     Journal,
+    JournalError,
     PayloadMismatchError,
     StaleAttemptError,
     Surface,
+    compute_payload_hash,
     derive_marker,
     resolve_db_path,
 )
+from sidefx.mcp_proxy import _is_ambiguous_error_text
 from sidefx.reconcilers import (
     DEFAULT_GITHUB_API_URL,
+    DEFAULT_MIN_RETRY_AGE_SECONDS,
     ENV_GITHUB_API_URL,
     GitPushSpec,
     Reconciler,
     ReconcileResult,
     ReconcileState,
     _record_age_seconds,
+    ambiguous_selectors,
     default_reconcilers,
     format_summary_with_meta,
     has_reconciler,
     inject_marker_into_gh_args,
     inject_marker_into_json_body,
     inspect_git_push,
+    parse_summary_meta,
     reconcile_action,
 )
 from sidefx.reconcilers.base import sanitize_text
-from sidefx.reconcilers.git_push import _resolve_push_endpoint, redact_remote_for_display
+from sidefx.reconcilers.git_push import (
+    _resolve_push_endpoint,
+    _run_git,
+    is_dry_run_push,
+    push_was_refused,
+    redact_remote_for_display,
+)
 from sidefx.reconcilers.github import _is_loopback_host, parse_github_repo
 from sidefx.session import resolve_session_id
 
-DEFAULT_MIN_RETRY_AGE_SECONDS = 5.0
 EXIT_PAYLOAD_MISMATCH = 2
 EXIT_OUTCOME_UNKNOWN = 75
 EXIT_TIMEOUT = 124
@@ -77,8 +95,16 @@ _GIT_HTTPS_REPO_RE = re.compile(
 )
 _GH_HOST_REPO_RE = re.compile(r"^([A-Za-z0-9.-]+)/([A-Za-z0-9._-]{1,100})/([A-Za-z0-9._-]{1,100})$")
 
-# Curl exit codes that prove failure occurred BEFORE sending any request payload.
-_CURL_PRE_CONNECT_EXIT_CODES = frozenset({2, 3, 5, 6, 7})
+# Curl exit codes that prove failure occurred BEFORE sending any request payload: bad usage,
+# bad URL, DNS, connect, and a server certificate that was refused.
+_CURL_PRE_CONNECT_EXIT_CODES = frozenset({2, 3, 5, 6, 7, 60})
+_CURL_USAGE_EXIT_CODE = 2
+_CURL_TIMEOUT_EXIT_CODE = 28
+
+# How long a child gets between SIGTERM and SIGKILL to finish or roll back its write.
+_TERM_GRACE_SECONDS = 3.0
+# Enough of stderr to hold the final error of a script, without its earlier progress output.
+_STDERR_TAIL_CHARS = 4000
 
 
 class _SignalTermination(BaseException):
@@ -109,6 +135,7 @@ class WrapResult:
     stderr_bytes: bytes = b""
     error: str | None = None
     reconcile_result: ReconcileResult | None = None
+    notice: str | None = None  # printed to stderr by the CLI whatever the exit code
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,8 +532,19 @@ _GH_DETERMINISTIC_SUBCOMMANDS = frozenset(
 _GH_NORMALIZABLE_EQ_FLAGS = frozenset(
     {"--repo", "--title", "--body", "--body-file", "--base", "--head"}
 )
+# `--edit-last` is here because setting body A, then B, then A again is three real edits.
 _GH_DYNAMIC_RANDOM_FLAGS = frozenset(
-    {"-f", "--fill", "--fill-first", "--fill-verbose", "-w", "--web", "-e", "--editor"}
+    {
+        "-f",
+        "--fill",
+        "--fill-first",
+        "--fill-verbose",
+        "-w",
+        "--web",
+        "-e",
+        "--editor",
+        "--edit-last",
+    }
 )
 _MAX_GH_BODY_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB cap when hashing --body-file
 
@@ -539,6 +577,50 @@ _GH_VALUE_FLAGS = frozenset(
         "--template",
     }
 )
+
+
+def _canonical_gh_argv(cmd: Sequence[str]) -> list[str]:
+    """Rewrite ``gh issue|pr -R x new ...`` as ``gh issue|pr create -R x ...``.
+
+    ``new`` is gh's alias for ``create`` and ``-R`` may precede the subcommand. The rest of this
+    module expects the subcommand at ``argv[2]``. Every other command is returned unchanged.
+    """
+    argv = list(cmd)
+    if not argv or os.path.basename(argv[0]).lower() not in ("gh", "gh.exe"):
+        return argv
+    words: list[str] = []
+    repo_flags: list[str] = []
+    idx = 1
+    while idx < len(argv) and len(words) < 2:
+        tok = argv[idx]
+        width = 2 if tok in ("-R", "--repo") else 1
+        if tok == "--repo" or tok.startswith(("-R", "--repo=")):
+            repo_flags.extend(argv[idx : idx + width])
+        elif tok.startswith("-"):
+            return argv
+        else:
+            words.append(tok.lower())
+        idx += width
+    if words[1:] == ["new"]:
+        words[1] = "create"
+    if tuple(words) not in _GH_DETERMINISTIC_SUBCOMMANDS:
+        return argv
+    return [argv[0], *words, *repo_flags, *argv[idx:]]
+
+
+def _gh_no_write_flag(cmd: Sequence[str]) -> str | None:
+    """Return the flag that makes this ``gh`` create/comment print or open a page only."""
+    if len(cmd) < 3 or os.path.basename(cmd[0]).lower() not in ("gh", "gh.exe"):
+        return None
+    if (cmd[1].lower(), cmd[2].lower()) not in _GH_DETERMINISTIC_SUBCOMMANDS:
+        return None
+    idx = 3
+    while idx < len(cmd) and cmd[idx] != "--":
+        tok = cmd[idx]
+        if tok in ("--dry-run", "--web", "-w"):
+            return tok
+        idx += 2 if tok in _GH_VALUE_FLAGS else 1
+    return None
 
 
 def _normalize_gh_argv(cmd: Sequence[str]) -> list[str]:
@@ -648,12 +730,14 @@ def _derive_gh_auto_context(
     *,
     session_id: str,
     cwd: Path,
+    comment_head_sha: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Derive ``(action_id, extra_payload_fields)`` for safe ``gh`` writes, or ``None``.
 
     Falls back to ``None`` (caller generates a random ID) when content is dynamic or
     unhashable (``--fill``/``-f``, ``--web``, ``--editor``, ``--body-file -`` stdin,
     unreadable ``--body-file``, or ``gh pr create`` without ``--head`` outside a valid git HEAD).
+    ``comment_head_sha`` rebuilds the ID that releases up to 0.1.2 gave ``gh pr comment``.
     """
     if len(cmd) < 3:
         return None
@@ -727,7 +811,10 @@ def _derive_gh_auto_context(
         if not branch and not head_sha:
             return None
         extra["pr_head_branch"] = branch
-        extra["pr_head_sha"] = head_sha
+        # `gh pr comment` finds the PR by branch, so a new local commit does not change what a
+        # retry writes. `gh pr create` publishes the commit itself.
+        if sub2 == "create" or comment_head_sha or not branch:
+            extra["pr_head_sha"] = head_sha
 
     encoded = json.dumps(
         ["sidefx-cli-gh-v2", session_id, norm, extra],
@@ -794,6 +881,182 @@ def _derive_git_push_action_id(
     return None
 
 
+def _redact_explicit_target(raw: str) -> str:
+    """Strip credentials from a URL passed as ``--target``; other labels are kept as typed.
+
+    A digest of the original stands in for the removed part, so two targets that differ only
+    there stay two targets.
+    """
+    target = raw.strip()
+    base = target.split("#", 1)[0] if re.search(r"#\d+$", target) else target
+    if "://" not in base:
+        return target
+    http = base.lower().startswith(("http://", "https://"))
+    redacted = _redact_url_for_display(base) if http else redact_remote_for_display(base)
+    if redacted.lower() == base.lower():
+        return target
+    digest = hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"{redacted} <redacted:{digest}>"
+
+
+# curl's short options that matter here, by canonical long name.
+_CURL_SHORT_OPTIONS = {
+    "X": "request",
+    "d": "data",
+    "F": "form",
+    "T": "upload-file",
+    "w": "write-out",
+    "K": "config",
+    "L": "location",
+    "f": "fail",
+    "i": "include",
+    "v": "verbose",
+    "D": "dump-header",
+    "G": "get",
+    "I": "head",
+    ":": "next",
+    "g": "globoff",
+}
+_CURL_SHORT_WITH_VALUE = frozenset("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+# Long options that take a value; unlisted ones count as switches.
+_CURL_LONG_WITH_VALUE_NAMES = """
+aws-sigv4 cacert capath cert cert-type ciphers config connect-timeout connect-to cookie cookie-jar
+data data-ascii data-binary data-raw data-urlencode dns-servers doh-url dump-header
+expect100-timeout form form-string header interface json keepalive-time key key-type limit-rate
+max-filesize max-redirs max-time netrc-file noproxy oauth2-bearer output output-dir pass
+pinnedpubkey preproxy proto proto-redir proxy proxy-header proxy-user range rate referer request
+request-target resolve retry retry-delay retry-max-time socks5 socks5-hostname speed-limit
+speed-time stderr tls-max trace trace-ascii unix-socket upload-file url url-query user user-agent
+write-out
+"""
+_CURL_LONG_WITH_VALUE = frozenset(_CURL_LONG_WITH_VALUE_NAMES.split())
+_CURL_BODY_OPTIONS = frozenset(
+    {
+        "data",
+        "data-ascii",
+        "data-binary",
+        "data-raw",
+        "data-urlencode",
+        "form",
+        "form-string",
+        "json",
+        "upload-file",
+    }
+)
+_CURL_STATUS_VARIABLES = ("%{http_code}", "%{response_code}")
+
+
+def _curl_options(argv: Sequence[str]) -> Iterator[tuple[str, str]]:
+    """Yield ``(canonical option, value)`` pairs; positional URLs come out as ``url``."""
+    args = list(argv[1:])
+    while args:
+        tok = args.pop(0)
+        if tok.startswith("--") and len(tok) > 2:
+            name, eq, value = tok[2:].partition("=")
+            if not eq and name in _CURL_LONG_WITH_VALUE and args:
+                value = args.pop(0)
+            yield name, value
+        elif tok.startswith("-") and len(tok) > 1 and tok != "--":
+            for pos, char in enumerate(tok[1:], start=2):
+                name = _CURL_SHORT_OPTIONS.get(char, char)
+                if char in _CURL_SHORT_WITH_VALUE:
+                    yield name, tok[pos:] or (args.pop(0) if args else "")
+                    break
+                yield name, ""
+        elif tok != "--":
+            yield "url", tok
+
+
+def _curl_file_digests(argv: Sequence[str], *, cwd: Path) -> list[str]:
+    """Hash the files a curl command sends, so the same argv with new content is a new payload."""
+    names: list[str] = []
+    for option, value in _curl_options(argv):
+        if option in ("data", "data-ascii", "data-binary", "json") and value.startswith("@"):
+            names.append(value[1:])
+        elif option == "data-urlencode" and (match := re.match(r"[^=@]*@(.+)", value)):
+            names.append(match.group(1))
+        elif option == "form" and (match := re.match(r"[^=]*=[@<]([^;]+)", value)):
+            names.append(match.group(1).strip('"'))
+        elif option == "upload-file":
+            names.append(value)
+    digests: list[str] = []
+    for name in names:
+        path = cwd / name
+        try:
+            if path.is_file():  # skips `-` (stdin), pipes and devices, which cannot be re-read
+                with path.open("rb") as handle:
+                    digests.append(hashlib.file_digest(handle, "sha256").hexdigest())
+        except OSError:
+            continue
+    return digests
+
+
+def _curl_may_send_again(argv: Sequence[str]) -> bool:
+    """Return True when curl may contact a second host or repeat a request it already sent."""
+    options = list(_curl_options(argv))
+    urls = [value for option, value in options if option == "url"]
+    globbing = not any(option == "globoff" for option, _ in options)
+    return (
+        len(urls) > 1
+        or (globbing and any(char in url for url in urls for char in "{["))
+        or any(
+            option in ("location", "location-trusted", "next", "config")
+            or (option == "retry" and value != "0")
+            for option, value in options
+        )
+    )
+
+
+def _curl_visible_status(
+    options: Sequence[tuple[str, str]], stdout: str, stderr: str
+) -> str | None:
+    """Return the final HTTP status if the curl command was asked to print it."""
+    if {option for option, _ in options} & {"include", "verbose", "dump-header"}:
+        seen = re.findall(r"^(?:< )?HTTP/[\d.]+ (\d{3})\b", f"{stdout}\n{stderr}", re.MULTILINE)
+        if seen:
+            return seen[-1]
+    formats = [value for option, value in options if option == "write-out"]
+    if not formats:
+        return None
+    parts = re.split(r"(%\{[^}]*\})", formats[-1].replace("\\n", "\n").rstrip())
+    if sum(part in _CURL_STATUS_VARIABLES for part in parts) != 1:
+        return None
+    pattern = "".join(
+        r"(\d{3})"
+        if part in _CURL_STATUS_VARIABLES
+        else (".*?" if part.startswith("%{") else re.escape(part))
+        for part in parts
+    )
+    match = re.search(rf"{pattern}\Z", stdout.rstrip())
+    return match.group(1) if match else None
+
+
+def _curl_unproven_write(argv: Sequence[str], stdout: str, stderr: str) -> str | None:
+    """Explain why exit 0 does not prove that the server accepted this curl write, or None.
+
+    curl exits 0 for every HTTP answer, a 500 included, unless ``-f`` is given. sidefx cannot
+    ask curl for the status without changing the command, so it uses the status when the command
+    already prints it (``-i``, ``-v``, ``-w '%{http_code}'``) and otherwise records ``unknown``
+    rather than a confirmation nobody saw. ``-f`` is taken as proof although it lets a 3xx
+    redirect through: that answer is invisible here, and most ``curl -fsS`` writes never get one.
+    """
+    options = list(_curl_options(argv))
+    names = {option for option, _ in options}
+    methods = [value.upper() for option, value in options if option == "request"]
+    if methods:
+        method = methods[-1]
+    else:
+        method = "POST" if names & _CURL_BODY_OPTIONS and "get" not in names else "GET"
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    status = _curl_visible_status(options, stdout, stderr)
+    if status is not None:
+        return None if status.startswith("2") else f"the server answered HTTP {status}"
+    if names & {"fail", "fail-with-body"}:
+        return None
+    return "without -f, curl also exits 0 when the server answers HTTP 4xx or 5xx"
+
+
 def _build_command_plan(
     cmd: Sequence[str],
     *,
@@ -809,9 +1072,17 @@ def _build_command_plan(
     use_normalized_gh_payload: bool = False,
     gh_extra_payload: dict[str, Any] | None = None,
     use_normalized_git_push_payload: bool = False,
+    as_recorded_by: str | None = None,
 ) -> _CommandPlan:
+    """Resolve target, payload and argv for one command.
+
+    ``as_recorded_by`` ("0.1.2" or "0.1.0") rebuilds the journal key of an older release, whose
+    targets were not redacted and whose curl payload ignored the content of ``@file`` arguments.
+    """
     if not cmd:
         raise ValueError("Wrapped command must not be empty")
+    if explicit_target and as_recorded_by is None:
+        explicit_target = _redact_explicit_target(explicit_target)
 
     exe = os.path.basename(cmd[0]).lower()
     orig_argv = list(cmd)
@@ -866,6 +1137,12 @@ def _build_command_plan(
                 meta["repo"] = repo
             if issue_number is not None:
                 meta["issue_number"] = issue_number
+            if (
+                configured_gh_api != DEFAULT_GITHUB_API_URL
+                and _redact_url_for_display(configured_gh_api) == configured_gh_api
+            ):
+                # A later reconcile against another API host must not read "absent" there.
+                meta["api_base_url"] = configured_gh_api
             payload: dict[str, Any] = {
                 "argv": _normalize_gh_argv(orig_argv) if use_normalized_gh_payload else orig_argv,
                 "target": target,
@@ -971,6 +1248,8 @@ def _build_command_plan(
             cmd, marker="placeholder", configured_github_api_url=configured_gh_api
         )
         redacted_url = _redact_url_for_display(probe_url) if probe_url else None
+        if as_recorded_by == "0.1.0":
+            redacted_url = probe_url
         tool_name = explicit_tool.strip() if explicit_tool else "curl"
         target = (
             explicit_target.strip()
@@ -988,6 +1267,9 @@ def _build_command_plan(
             "target": target,
             "tool_name": tool_name,
         }
+        files_sha256 = _curl_file_digests(cmd, cwd=cwd) if as_recorded_by is None else []
+        if files_sha256:
+            payload["files_sha256"] = files_sha256
         return _CommandPlan(
             tool_name=tool_name,
             target=target,
@@ -1075,7 +1357,7 @@ def _extract_result_ref(plan: _CommandPlan, stdout: str) -> tuple[str | None, bo
     return None, True
 
 
-def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int) -> bool:
+def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int, stderr: str = "") -> bool:
     """Decide whether a non-zero exit could have occurred AFTER a remote side effect landed.
 
     Safety rules:
@@ -1083,44 +1365,90 @@ def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int) -> bool:
         (``returncode >= 128`` or ``124``) is ALWAYS ambiguous -> ``unknown``.
       - Wrapped ``gh`` and ``git push`` commands exiting non-zero are treated as
         ``unknown`` so post-write response-loss crashes are reconciled on retry rather
-        than blindly re-executed.
+        than blindly re-executed. The exception is a push that git's own output shows was
+        refused, or that failed before it sent anything.
       - Wrapped ``curl`` commands are ``failed`` ONLY for pre-connect/usage exit codes
-        (2, 3, 5, 6, 7); all other curl non-zero exits are ``unknown``.
-      - Generic non-reconcilable commands exiting ``1..125`` (excluding 124) are ``failed``.
+        (2, 3, 5, 6, 7, 60), and only when curl cannot have sent an earlier request (redirects,
+        retries, several URLs); all other curl non-zero exits are ``unknown``.
+      - Generic non-reconcilable commands exiting ``1..125`` (excluding 124) are ``failed``,
+        unless they exit 28 (curl's timeout code, passed on by ``set -e`` scripts) or end with
+        the error text of a lost connection or a timeout.
     """
+    if (
+        plan.kind == "git_push"
+        and returncode in (1, 128)
+        and push_was_refused(plan.exec_argv, stderr)
+    ):
+        return False
     if returncode < 0 or returncode >= 128 or returncode == EXIT_TIMEOUT:
         return True
     if plan.kind in ("gh", "git_push") or plan.is_reconcilable:
         return True
     if plan.kind == "curl":
-        return returncode not in _CURL_PRE_CONNECT_EXIT_CODES
-    return False
+        if returncode not in _CURL_PRE_CONNECT_EXIT_CODES:
+            return True
+        return returncode != _CURL_USAGE_EXIT_CODE and _curl_may_send_again(plan.exec_argv)
+    return returncode == _CURL_TIMEOUT_EXIT_CODE or _is_ambiguous_error_text(
+        stderr[-_STDERR_TAIL_CHARS:]
+    )
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate a child process and its entire POSIX process group cleanly."""
+def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> bool:
+    """Signal the child's process group (its own session, so the group ID is its PID)."""
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        return False
+    return True
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    """Terminate a child and its POSIX process group, and return the output it left behind.
+
+    The command gets ``_TERM_GRACE_SECONDS`` after SIGTERM to finish or roll back its work.
+    """
+    out_b, err_b = b"", b""
     if os.name == "posix":
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = None
-        if pgid is not None:
-            with contextlib.suppress(OSError):
-                os.killpg(pgid, signal.SIGTERM)
+        _signal_group(proc, signal.SIGTERM)
+        deadline = time.monotonic() + _TERM_GRACE_SECONDS
+        while proc.poll() is None and time.monotonic() < deadline:
+            # Keep reading, so a child that logs its cleanup never blocks on a full pipe.
             with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=0.5)
-            # ALWAYS send SIGKILL to the process group even if the leader already exited
-            # so any SIGTERM-ignoring grandchildren are terminated.
-            with contextlib.suppress(OSError):
-                os.killpg(pgid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=1.0)
-            return
-
-    with contextlib.suppress(OSError):
-        proc.kill()
+                proc.communicate(timeout=0.05)
+        # ALWAYS send SIGKILL to the process group even if the leader already exited
+        # so any SIGTERM-ignoring grandchildren are terminated.
+        _signal_group(proc, signal.SIGKILL)
+    else:
+        with contextlib.suppress(OSError):
+            proc.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=1.0)
+        out_b, err_b = proc.communicate(timeout=2.0)
+    return out_b or b"", err_b or b""
+
+
+class _StopSignals:
+    """Turns the first SIGINT/SIGTERM/SIGHUP into cleanup and any further one into SIGKILL.
+
+    Raising a second time would abort the cleanup and leave the child running.
+    """
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.first: int | None = None
+
+    def __call__(self, signum: int, _frame: Any) -> None:
+        if self.first is None:
+            self.first = signum
+            if self.proc is not None:
+                raise _SignalTermination(signum)
+        elif self.proc is not None:
+            _signal_group(self.proc, signal.SIGKILL)
+
+    def watch(self, proc: subprocess.Popen[bytes]) -> None:
+        """Start covering ``proc``, acting on a signal that arrived while it was starting."""
+        self.proc = proc
+        if self.first is not None:
+            raise _SignalTermination(self.first)
 
 
 def _run_subprocess(
@@ -1145,19 +1473,14 @@ def _run_subprocess(
         popen_kwargs["start_new_session"] = True
 
     installed_signals: list[tuple[int, Any]] = []
-    if threading.current_thread() is threading.main_thread():
-
-        def _on_signal(signum: int, _frame: Any) -> None:
-            raise _SignalTermination(signum)
-
-        for sig_name in ("SIGTERM", "SIGHUP"):
-            sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                try:
-                    prev = signal.signal(sig, _on_signal)
-                    installed_signals.append((sig, prev))
-                except (OSError, ValueError):
-                    pass
+    stop_signals = _StopSignals()
+    if os.name == "posix" and threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            # `nohup` and background jobs start sidefx with the signal ignored: keep it so.
+            if sig != signal.SIGTERM and signal.getsignal(sig) is signal.SIG_IGN:
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                installed_signals.append((sig, signal.signal(sig, stop_signals)))
 
     try:
         try:
@@ -1170,45 +1493,30 @@ def _run_subprocess(
             return None, b"", str(exc).encode("utf-8", errors="replace"), "os_error", None
 
         try:
+            stop_signals.watch(proc)
             out_b, err_b = proc.communicate(timeout=timeout_seconds)
             return proc.returncode, out_b or b"", err_b or b"", None, None
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
-            try:
-                out_b, err_b = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                out_b, err_b = b"", b""
-            return None, out_b or b"", err_b or b"", "timeout", None
+        except subprocess.TimeoutExpired as exc:
+            if proc.poll() is not None:
+                # The command itself finished; something it left in the background still holds
+                # its output open. Report the command's own result and leave that process alone.
+                return proc.returncode, exc.output or b"", exc.stderr or b"", None, None
+            return None, *_kill_process_tree(proc), "timeout", None
         except _SignalTermination as exc:
-            # Ignore a second SIGTERM/SIGHUP during cleanup so child-tree SIGKILL completes.
-            for sig, _ in installed_signals:
-                with contextlib.suppress(OSError, ValueError):
-                    signal.signal(sig, signal.SIG_IGN)
-            _kill_process_tree(proc)
-            try:
-                out_b, err_b = proc.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                out_b, err_b = b"", b""
-            return None, out_b or b"", err_b or b"", "signal", exc.signum
+            return None, *_kill_process_tree(proc), "signal", exc.signum
         except KeyboardInterrupt:
-            for sig, _ in installed_signals:
-                with contextlib.suppress(OSError, ValueError):
-                    signal.signal(sig, signal.SIG_IGN)
-            _kill_process_tree(proc)
-            try:
-                out_b, err_b = proc.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                out_b, err_b = b"", b""
-            return None, out_b or b"", err_b or b"", "interrupted", signal.SIGINT
+            return None, *_kill_process_tree(proc), "interrupted", signal.SIGINT
         except BaseException:
             _kill_process_tree(proc)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.communicate(timeout=1.0)
             raise
     finally:
         for sig, prev in installed_signals:
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig, prev)
+
+
+class _JournalWriteFailed(Exception):
+    """The command ran, but its outcome could not be stored. The row is still ``pending``."""
 
 
 def _safe_finalize(
@@ -1239,10 +1547,65 @@ def _safe_finalize(
             raise ValueError(f"Unknown finalizer: {fn_name}")
         return rec.status, rec.result_ref, None
     except (StaleAttemptError, InvalidStateTransitionError) as exc:
+        if fn_name == "confirmed" and isinstance(exc, InvalidStateTransitionError):
+            # Someone gave up on this attempt while it was still running, and it succeeded.
+            with contextlib.suppress(StaleAttemptError, InvalidStateTransitionError):
+                rec = journal.mark_reconciled(
+                    actor, target, action_id, attempt=attempt, result_ref=result_ref
+                )
+                return rec.status, rec.result_ref, None
         latest = journal.get_action(actor, target, action_id)
         status = latest.status if latest is not None else None
         ref = latest.result_ref if latest is not None else result_ref
         return status, ref, f"Journal state changed concurrently during execution: {exc}"
+    except (JournalError, sqlite3.Error) as exc:
+        raise _JournalWriteFailed(str(exc)) from exc
+
+
+def _find_recorded_plan(
+    journal: Journal,
+    plans: Sequence[_CommandPlan],
+    *,
+    actor: str,
+    action_id: str,
+) -> _CommandPlan | None:
+    """Return the first plan whose exact key and payload are already in the journal."""
+    for plan in plans:
+        row = journal.get_action(actor, plan.target, action_id)
+        if (
+            row is not None
+            and row.tool_name == plan.tool_name
+            and row.payload_hash == compute_payload_hash(plan.payload)
+        ):
+            return plan
+    return None
+
+
+def _overwrites_unseen_commits(
+    journal: Journal, spec: GitPushSpec, *, session_id: str, actor: str
+) -> bool:
+    """Return True if repeating this forced push would drop commits that sidefx did not push.
+
+    Fine: the ref is gone, it is an ancestor of the pushed commit, or it is at a commit that a
+    recorded push put there (force-pushing A, then B, then A again).
+    """
+    if not spec.is_force or spec.is_delete or spec.before_sha is None or not spec.expected_sha:
+        return False
+    ancestry = _run_git(
+        ["merge-base", "--is-ancestor", spec.before_sha, spec.expected_sha], cwd=Path(spec.cwd)
+    )
+    if ancestry is not None and ancestry.returncode == 0:
+        return False
+    own_id = _derive_git_push_action_id(
+        replace(spec, expected_sha=spec.before_sha), session_id=session_id
+    )
+    return not (
+        own_id
+        and any(
+            row.status in (ActionStatus.CONFIRMED, ActionStatus.RECONCILED)
+            for row in journal.list_actions(actor=actor, action_id=own_id)
+        )
+    )
 
 
 def wrap_command(
@@ -1303,8 +1666,43 @@ def wrap_command(
         raise ValueError("Cannot specify both action_id and random_action_id")
 
     effective_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
-    probe_timeout = min(timeout_seconds, 15.0)
-    pre_push_spec: GitPushSpec | None = None
+    typed_cmd = cmd
+    cmd = _canonical_gh_argv(cmd)
+
+    # Reading the remote before a push counts towards the command's own timeout.
+    started = time.monotonic()
+    pre_push_spec = inspect_git_push(
+        cmd, cwd=effective_cwd, probe_remote=True, timeout_seconds=min(timeout_seconds, 15.0)
+    )
+    probe_seconds = time.monotonic() - started if pre_push_spec is not None else 0.0
+    no_write_flag = (
+        "--dry-run"
+        if pre_push_spec is not None and is_dry_run_push(pre_push_spec)
+        else _gh_no_write_flag(cmd)
+    )
+    if no_write_flag is not None:
+        return _run_unrecorded(
+            typed_cmd,
+            flag=no_write_flag,
+            target=target or "",
+            cwd=effective_cwd,
+            timeout_seconds=timeout_seconds,
+            env=env,
+        )
+    if probe_seconds >= timeout_seconds:
+        return WrapResult(
+            exit_code=EXIT_TIMEOUT,
+            action_id=action_id or "",
+            marker="",
+            target=target or "",
+            tool_name=tool_name or "git_push",
+            status=None,
+            executed=False,
+            error=(
+                f"Timed out after {timeout_seconds:g}s while reading the remote before the push. "
+                "This run pushed nothing and recorded nothing"
+            ),
+        )
 
     auto_gh_id = False
     gh_extra_payload: dict[str, Any] | None = None
@@ -1319,36 +1717,58 @@ def wrap_command(
         gh_auto = _derive_gh_auto_context(cmd, session_id=session_id, cwd=effective_cwd)
         derived_id: str | None = None
         if gh_auto is not None:
+            old_auto = _derive_gh_auto_context(
+                cmd, session_id=session_id, cwd=effective_cwd, comment_head_sha=True
+            )
+            if old_auto is not None and journal.list_actions(actor=actor, action_id=old_auto[0]):
+                gh_auto = old_auto
             derived_id, gh_extra_payload = gh_auto
             auto_gh_id = True
-        else:
-            pre_push_spec = inspect_git_push(
-                cmd,
-                cwd=effective_cwd,
-                probe_remote=True,
-                timeout_seconds=probe_timeout,
-            )
-            if pre_push_spec is not None:
-                derived_id = _derive_git_push_action_id(pre_push_spec, session_id=session_id)
-                if derived_id is not None:
-                    auto_git_push_id = True
+        elif pre_push_spec is not None:
+            derived_id = _derive_git_push_action_id(pre_push_spec, session_id=session_id)
+            auto_git_push_id = derived_id is not None
         resolved_action_id = derived_id or f"cli-{uuid.uuid4().hex[:16]}"
 
-    plan = _build_command_plan(
-        cmd,
-        actor=actor,
-        action_id=resolved_action_id,
-        explicit_target=target,
-        explicit_tool=tool_name,
-        cwd=effective_cwd,
-        github_api_url=github_api_url,
-        probe_git_remote=True,
-        probe_timeout_seconds=probe_timeout,
-        pre_inspected_push=pre_push_spec,
-        use_normalized_gh_payload=auto_gh_id,
-        gh_extra_payload=gh_extra_payload,
-        use_normalized_git_push_payload=auto_git_push_id,
-    )
+    def plan_for(argv: Sequence[str], as_recorded_by: str | None = None) -> _CommandPlan:
+        return _build_command_plan(
+            argv,
+            actor=actor,
+            action_id=resolved_action_id,
+            explicit_target=target,
+            explicit_tool=tool_name,
+            cwd=effective_cwd,
+            github_api_url=github_api_url,
+            pre_inspected_push=pre_push_spec,
+            use_normalized_gh_payload=auto_gh_id,
+            gh_extra_payload=gh_extra_payload,
+            use_normalized_git_push_payload=auto_git_push_id,
+            as_recorded_by=as_recorded_by,
+        )
+
+    plan = plan_for(cmd)
+    if pre_push_spec is not None and pre_push_spec.delete_ref_guessed:
+        # Neither a branch nor a tag has this name any more. If the journal knows the tag's
+        # deletion, this is a retry of that one.
+        branch_id, branch_spec = resolved_action_id, pre_push_spec
+        ref_name = (pre_push_spec.remote_ref or "").removeprefix("refs/heads/")
+        pre_push_spec = replace(pre_push_spec, remote_ref=f"refs/tags/{ref_name}")
+        if auto_git_push_id:
+            resolved_action_id = (
+                _derive_git_push_action_id(pre_push_spec, session_id=session_id) or branch_id
+            )
+        tag_plan = plan_for(cmd)
+        if _find_recorded_plan(journal, [tag_plan], actor=actor, action_id=resolved_action_id):
+            plan = tag_plan
+        else:
+            resolved_action_id, pre_push_spec = branch_id, branch_spec
+    if (action_id is not None or target is not None) and not _find_recorded_plan(
+        journal, [plan], actor=actor, action_id=resolved_action_id
+    ):
+        # A row written by an older release keeps its old key, so an upgrade never re-sends it.
+        older = [plan_for(typed_cmd, as_recorded_by=release) for release in ("0.1.2", "0.1.0")]
+        plan = (
+            _find_recorded_plan(journal, older, actor=actor, action_id=resolved_action_id) or plan
+        )
 
     summary_str = format_summary_with_meta(plan.display_summary, plan.meta)
     expected_marker = derive_marker(actor, plan.target, resolved_action_id)
@@ -1377,6 +1797,22 @@ def wrap_command(
             error=payload_mismatch_message(exc, id_source="--action-id", payload_noun="command"),
         )
 
+    notice: str | None = None
+    if action_id is not None and begin_res.decision == BeginDecision.PROCEED:
+        others = [
+            row
+            for row in journal.list_actions(actor=actor, action_id=resolved_action_id)
+            if row.target != plan.target
+        ]
+        if others and not begin_res.retried:
+            notice = (
+                f"sidefx: warning: action ID {resolved_action_id!r} is already "
+                f"{others[0].status.value} for target {_redact_secrets_in_text(others[0].target)!r}"
+                f", but this command has target {_redact_secrets_in_text(plan.target)!r}, so it "
+                "ran as a separate action. For a retry, repeat the command exactly or pass the "
+                "same --target."
+            )
+
     # For auto-derived `git push` IDs on REPLAY:
     #   1. If `before_known` is False (pre-push `ls-remote` probe failed/timed out), refuse
     #      to blindly replay exit 0 because the remote ref may have moved or been deleted!
@@ -1404,6 +1840,25 @@ def wrap_command(
                 status=rec_unverified.status,
                 executed=False,
                 error=msg,
+            )
+
+        if _overwrites_unseen_commits(journal, pre_push_spec, session_id=session_id, actor=actor):
+            done = begin_res.record
+            return WrapResult(
+                exit_code=EXIT_OUTCOME_UNKNOWN,
+                action_id=done.action_id,
+                marker=done.marker,
+                target=done.target,
+                tool_name=done.tool_name,
+                status=done.status,
+                executed=False,
+                error=(
+                    f"sidefx: not pushed. This forced push is already {done.status.value}, and "
+                    f"{pre_push_spec.remote_ref} has since moved to "
+                    f"{(pre_push_spec.before_sha or '')[:12]}. Forcing it again would overwrite "
+                    "that commit. Fetch and look first; to overwrite it on purpose, run "
+                    "`sidefx wrap --random-action-id -- <same command>`"
+                ),
             )
 
         wants_set_upstream = _git_push_has_set_upstream(cmd)
@@ -1623,7 +2078,7 @@ def wrap_command(
         returncode, out_bytes, err_bytes, err_kind, term_signum = _run_subprocess(
             plan.exec_argv,
             cwd=effective_cwd,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout_seconds - probe_seconds,
             env=env,
         )
     except BaseException as exc:
@@ -1638,6 +2093,112 @@ def wrap_command(
         )
         raise
 
+    try:
+        result = _record_outcome(
+            journal,
+            plan,
+            record,
+            actor=actor,
+            attempt=attempt,
+            timeout_seconds=timeout_seconds,
+            returncode=returncode,
+            out_bytes=out_bytes,
+            err_bytes=err_bytes,
+            err_kind=err_kind,
+            term_signum=term_signum,
+        )
+    except _JournalWriteFailed as exc:
+        exit_code, how_it_ended = _describe_exit(returncode, err_kind, term_signum)
+        result = WrapResult(
+            exit_code=exit_code or EXIT_OUTCOME_UNKNOWN,
+            action_id=record.action_id,
+            marker=record.marker,
+            target=record.target,
+            tool_name=record.tool_name,
+            status=ActionStatus.PENDING,
+            executed=err_kind not in _NOT_STARTED_KINDS,
+            stdout=out_bytes.decode("utf-8", errors="replace"),
+            stderr=err_bytes.decode("utf-8", errors="replace"),
+            stdout_bytes=out_bytes,
+            stderr_bytes=err_bytes,
+            error=(
+                f"{OUTCOME_UNKNOWN_BANNER} (action_id={record.action_id}, "
+                f"marker={record.marker}): the command {how_it_ended}, but sidefx could not "
+                f"record that ({exc})"
+            ),
+        )
+    if notice:
+        result = replace(result, notice="\n".join(filter(None, (notice, result.notice))))
+    return result
+
+
+_NOT_STARTED_KINDS = ("not_found", "permission", "os_error")
+
+
+def _describe_exit(
+    returncode: int | None, err_kind: str | None, term_signum: int | None
+) -> tuple[int, str]:
+    """Return the shell exit code and a few words on how the command ended."""
+    if err_kind in _NOT_STARTED_KINDS:
+        code = {"not_found": EXIT_NOT_FOUND, "permission": EXIT_NOT_EXECUTABLE}.get(err_kind, 1)
+        return code, "could not be started"
+    if err_kind == "timeout":
+        return EXIT_TIMEOUT, "timed out"
+    if err_kind is not None:
+        return 128 + (term_signum or 0), f"was stopped by signal {term_signum}"
+    assert returncode is not None
+    if returncode < 0:
+        return 128 - returncode, f"was killed by signal {-returncode}"
+    return returncode, f"ran and exited {returncode}"
+
+
+def _run_unrecorded(
+    cmd: Sequence[str],
+    *,
+    flag: str,
+    target: str,
+    cwd: Path,
+    timeout_seconds: float,
+    env: dict[str, str] | None,
+) -> WrapResult:
+    """Run a command that writes nothing, without claiming a write in the journal."""
+    returncode, out_bytes, err_bytes, err_kind, term_signum = _run_subprocess(
+        cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env
+    )
+    exit_code, how_it_ended = _describe_exit(returncode, err_kind, term_signum)
+    return WrapResult(
+        exit_code=exit_code,
+        action_id="",
+        marker="",
+        target=target,
+        tool_name=os.path.basename(cmd[0]),
+        status=None,
+        executed=err_kind not in _NOT_STARTED_KINDS,
+        stdout=out_bytes.decode("utf-8", errors="replace"),
+        stderr=err_bytes.decode("utf-8", errors="replace"),
+        stdout_bytes=out_bytes,
+        stderr_bytes=err_bytes,
+        error=f"The command {how_it_ended}" if err_kind is not None else None,
+        notice=f"sidefx: {flag} writes nothing, so this run was not recorded in the journal.",
+    )
+
+
+def _record_outcome(
+    journal: Journal,
+    plan: _CommandPlan,
+    record: ActionRecord,
+    *,
+    actor: str,
+    attempt: int,
+    timeout_seconds: float,
+    returncode: int | None,
+    out_bytes: bytes,
+    err_bytes: bytes,
+    err_kind: str | None,
+    term_signum: int | None,
+) -> WrapResult:
+    """Classify how the command ended, store that, and describe it to the caller."""
+    resolved_action_id = record.action_id
     stdout = out_bytes.decode("utf-8", errors="replace")
     stderr = err_bytes.decode("utf-8", errors="replace")
 
@@ -1739,6 +2300,40 @@ def wrap_command(
 
     assert returncode is not None
     if returncode == 0:
+        doubt = (
+            _curl_unproven_write(plan.exec_argv, stdout, stderr)
+            if plan.kind == "curl" and plan.meta.get("adapter") != "github"
+            else None
+        )
+        if doubt is not None:
+            status, final_ref, conflict = _safe_finalize(
+                journal,
+                fn_name="unknown",
+                actor=actor,
+                target=plan.target,
+                action_id=resolved_action_id,
+                attempt=attempt,
+                error=f"curl exited 0, but {doubt}",
+            )
+            return WrapResult(
+                exit_code=0,
+                action_id=record.action_id,
+                marker=record.marker,
+                target=record.target,
+                tool_name=record.tool_name,
+                status=status,
+                executed=True,
+                result_ref=final_ref,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_bytes=out_bytes,
+                stderr_bytes=err_bytes,
+                error=conflict,
+                notice=(
+                    f"sidefx: curl exited 0, but {doubt}. Recorded as unknown, not confirmed "
+                    f"(action_id={record.action_id}). With `curl -fsS`, sidefx can tell."
+                ),
+            )
         result_ref, confirmed_ok = _extract_result_ref(plan, stdout)
         if not confirmed_ok:
             err_msg = (
@@ -1818,7 +2413,7 @@ def wrap_command(
         err_detail = f"{err_detail[: _MAX_ERR_DETAIL_CHARS - 1]}…"
     if not err_detail:
         err_detail = f"Command exited with code {returncode}"
-    if _is_ambiguous_nonzero_exit(plan, returncode):
+    if _is_ambiguous_nonzero_exit(plan, returncode, stderr):
         status, _, conflict = _safe_finalize(
             journal,
             fn_name="unknown",
@@ -1988,11 +2583,30 @@ def _write_stream(stream: Any, raw_bytes: bytes, text_fallback: str) -> None:
             buf.write(raw_bytes)
             buf.flush()
             return
+        except BrokenPipeError:
+            _discard_further_output(stream)
+            return
         except (OSError, AttributeError):
             pass
     if text_fallback:
-        stream.write(text_fallback)
-        stream.flush()
+        try:
+            stream.write(text_fallback)
+            stream.flush()
+        except BrokenPipeError:
+            _discard_further_output(stream)
+
+
+def _discard_further_output(stream: Any) -> None:
+    """Point a stream whose reader left (``| head -1``) at the null device.
+
+    The child's exit code must survive, also when Python flushes the stream while exiting.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        null_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null_fd, stream.fileno())
+        finally:
+            os.close(null_fd)
 
 
 def _unresolved_hint(
@@ -2001,15 +2615,29 @@ def _unresolved_hint(
     *,
     actor: str,
     db_raw: str | None,
+    config_path: str | None,
+    github_api_url: str | None,
 ) -> str | None:
     """Next-step text for a wrap call that left its action ``pending`` or ``unknown``."""
-    if res.exit_code == 0 or res.status not in (ActionStatus.UNKNOWN, ActionStatus.PENDING):
+    if res.status not in (ActionStatus.UNKNOWN, ActionStatus.PENDING):
         return None
-    record = journal.get_action(actor, res.target, res.action_id)
+    record: ActionRecord | None = None
+    selectors: dict[str, str] = {}
+    with contextlib.suppress(JournalError):
+        record = journal.get_action(actor, res.target, res.action_id)
+        if record is not None:
+            selectors = ambiguous_selectors(journal, record)
+    _, meta = parse_summary_meta(record.summary if record is not None else None)
+    checkable = record is not None and has_reconciler(record)
     return outcome_unknown_cli_hint(
         res.action_id,
         db_path=db_raw,
-        has_reconciler=record is not None and has_reconciler(record),
+        has_reconciler=checkable and meta.get("reconcilable") is not False,
+        config_path=config_path,
+        github_api_url=github_api_url,
+        pending=res.status == ActionStatus.PENDING,
+        retry_can_settle=meta.get("before_known") is not False,
+        **selectors,
     )
 
 
@@ -2063,8 +2691,24 @@ def handle_wrap_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
             github_api_url=sub_args.github_api_url,
             auto_reconcile=not sub_args.no_reconcile,
         )
-        hint = _unresolved_hint(journal, res, actor=actor, db_raw=db_raw)
+        hint = _unresolved_hint(
+            journal,
+            res,
+            actor=actor,
+            db_raw=db_raw,
+            config_path=sub_args.config_path or getattr(args, "config_path", None),
+            github_api_url=sub_args.github_api_url,
+        )
 
+    try:
+        _print_wrap_result(res, hint)
+    except BrokenPipeError:
+        _discard_further_output(sys.stderr)
+    return res.exit_code
+
+
+def _print_wrap_result(res: WrapResult, hint: str | None) -> None:
+    """Print the child's output, then what sidefx did about it on stderr."""
     _write_stream(sys.stdout, res.stdout_bytes, res.stdout)
     _write_stream(sys.stderr, res.stderr_bytes, res.stderr)
     will_print_diag = bool(
@@ -2072,6 +2716,7 @@ def handle_wrap_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
         or res.reconciled
         or (res.error and res.exit_code != 0 and res.error.strip() != res.stderr.strip())
         or hint
+        or res.notice
     )
     if (res.stderr or res.stderr_bytes) and (not res.executed or will_print_diag):
         ends_with_nl = (
@@ -2093,7 +2738,7 @@ def handle_wrap_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
         )
     elif res.error and res.exit_code != 0 and res.error.strip() != res.stderr.strip():
         print(res.error, file=sys.stderr)
+    if res.notice:
+        print(res.notice, file=sys.stderr)
     if hint:
         print(hint, file=sys.stderr)
-
-    return res.exit_code
