@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from sidefx.cli import main
+from sidefx.guidance import replay_command
 from sidefx.journal import (
     ActionRecord,
     ActionStatus,
@@ -469,7 +470,11 @@ def test_curl_that_already_sent_one_request_is_unknown(tmp_path: Path, web: Web)
 
 @pytest.mark.parametrize(
     ("flags", "expected"),
-    [(("-fsS",), ActionStatus.UNKNOWN), (("-fsS", "--fail-early"), ActionStatus.CONFIRMED)],
+    [
+        (("-fsS",), ActionStatus.UNKNOWN),
+        (("-sS", "--fail-early"), ActionStatus.UNKNOWN),
+        (("-fsS", "--fail-early"), ActionStatus.CONFIRMED),
+    ],
 )
 def test_curl_exit_code_covers_only_the_last_of_several_urls(
     tmp_path: Path, web: Web, flags: tuple[str, ...], expected: ActionStatus
@@ -477,6 +482,14 @@ def test_curl_exit_code_covers_only_the_last_of_several_urls(
     db = tmp_path / "j.db"
     assert wrap(db, "curl", *flags, "-d", "a=1", f"{web.url}/1", f"{web.url}/2") == 0
     assert rows(db)[0].status == expected
+
+
+def test_curl_to_an_ipv6_address_is_one_request(tmp_path: Path) -> None:
+    db = tmp_path / "j.db"
+    curl = write_script(tmp_path / "bin" / "curl", "#!/bin/sh\nexit 0\n")
+    assert wrap(db, str(curl), "-fsS", "-d", "a=1", "http://[::1]:8080/hook") == 0
+    assert wrap(db, str(curl), "-fsS", "-d", "a=1", "http://[::1]:8080/hook[1-2]") == 0
+    assert [row.status for row in rows(db)] == [ActionStatus.CONFIRMED, ActionStatus.UNKNOWN]
 
 
 def test_curl_that_never_connected_is_failed(tmp_path: Path) -> None:
@@ -585,6 +598,9 @@ def writes(tmp_path: Path) -> int:
         "echo 'HTTP 504 Gateway Timeout' >&2; exit 1",
         "echo 'dial tcp 10.0.0.1:443: i/o timeout' >&2; exit 1",
         "echo 'Error: request timeout' >&2; exit 1",
+        "echo 'java.io.InterruptedIOException: timeout' >&2; exit 1",
+        "echo 'npm error code ERR_SOCKET_TIMEOUT' >&2; exit 1",
+        "echo 'Error from server (Timeout): the request may still be processing' >&2; exit 1",
     ],
 )
 def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str) -> None:
@@ -606,6 +622,11 @@ def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str)
         "ValueError: invalid value for --timeout: abc",
         "error: unknown field request_timeout in config.yml",
         "connection timeout: 30s\nerror: VERSION file is missing",
+        "Setting connection timeout to 30 seconds\nerror: VERSION file is missing",
+        "Error: no VERSION\n  --timeout duration   request timeout in seconds (default 30)",
+        "Error: no VERSION\n  -timeout duration\n    \trequest timeout",
+        "    except requests.exceptions.ReadTimeout:\nNameError: name 'ReadTimeout' is not defined",
+        "error: REQUEST_TIMEOUT is not set",
     ],
 )
 def test_script_with_an_ordinary_error_can_be_repeated(tmp_path: Path, error: str) -> None:
@@ -717,6 +738,7 @@ def test_printed_replay_names_the_same_journal_actor_and_target(
         replay = printed_commands(capfd.readouterr().out, "wrap")[0]
         assert replay[-2:] == ["<same", "command>"]
         assert main([*replay[1:-2], *command]) == 0
+    assert "--target <original target>" in replay_command("a1", db_path=db, target="token abc12345")
     assert writes(tmp_path) == 1
     assert len(web.posts) == 1
 

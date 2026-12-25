@@ -1037,7 +1037,12 @@ def _curl_only_reads(options: Sequence[tuple[str, str]]) -> bool:
 
 def _curl_has_several_requests(options: Sequence[tuple[str, str]]) -> bool:
     names = [option for option, _ in options]
-    urls = [value for option, value in options if option == "url"]
+    # The brackets of an IPv6 host such as `http://[::1]:80/` are not a range.
+    urls = [
+        re.sub(r"^(\w+://)?([^/@]*@)?\[[0-9A-Fa-f:.%]+\]", "", value)
+        for option, value in options
+        if option == "url"
+    ]
     globbing = "globoff" not in names and any(char in url for url in urls for char in "{[")
     return len(urls) > 1 or globbing or "next" in names
 
@@ -1093,14 +1098,16 @@ def _curl_unproven_write(argv: Sequence[str], stdout: str, stderr: str) -> str |
     names = {option for option, _ in options}
     if "config" not in names and _curl_only_reads(options):
         return None
-    if _curl_has_several_requests(options) and "fail-early" not in names:
+    fails_on_error = bool(names & {"fail", "fail-with-body"})
+    if _curl_has_several_requests(options) and not (fails_on_error and "fail-early" in names):
         return (
-            "with several URLs its exit code covers only the last one, unless --fail-early is set"
+            "with several URLs its exit code covers only the last one, "
+            "unless -f and --fail-early are set"
         )
     status = _curl_visible_status(options, stdout, stderr)
     if status is not None:
         return None if status.startswith("2") else f"the server answered HTTP {status}"
-    if names & {"fail", "fail-with-body"}:
+    if fails_on_error:
         return None
     return "without -f, curl also exits 0 when the server answers HTTP 4xx or 5xx"
 
@@ -1405,17 +1412,21 @@ def _extract_result_ref(plan: _CommandPlan, stdout: str) -> tuple[str | None, bo
     return None, True
 
 
-# A command's stderr also names options (`[--timeout TIMEOUT]`, "timeout=30s"). Only wording that
-# reports a timeout counts.
+# A command's stderr also names options and settings (`[--timeout TIMEOUT]`, "timeout=30s", a
+# help text). Only wording that reports a timeout counts.
 _TIMEOUT_EVENT_RE = re.compile(
-    r"\b[A-Za-z]*Time[Oo]ut(?:Error|Exception|Expired)\b"
-    r"|\b(?:Read|Write|Request|Socket)Timeout\b"
-    r"|(?i:\b(?:i/o|gateway|read|write|request|response|connection|socket|network|operation)"
-    r"[ ]time-?out\b(?!\s*[=:(]?\s*\d))"
+    r"\b[A-Za-z]*(?:Time[Oo]ut(?:Error|Exception|Expired)"
+    r"|(?:Read|Write|Request|Socket|Network)Timeout)\b(?!'|:\s*$)"
+    r"|\bTimeout::Error\b|\(Timeout\)|\.Timeout of \d|\b(?:UND_)?ERR_[A-Z_]*TIMEOUT\b"
+    r"|(?i:\b(?:i/o|gateway) time-?out\b)"
+    r"|(?i:(?:^|:\s|\b\d{3}\s|^upstream )"
+    r"(?:read|write|request|response|connection|socket|network|operation) time-?out[.\"']*\s*$)"
+    r"|(?i:\b(?:read|write|request|response|connection|socket|network|operation)"
+    r" time-?out (?:at:|(?:while|error|on endpoint)\b))"
     r"|(?i:\btime-?out (?:was )?"
-    r"(?:exceeded|expired|reached|occurred|while|after|waiting|awaiting)\b)"
-    r"|(?i:\btimeout of \d+ ?m?s exceeded\b)"
-    r"|(?i:\b(?:error|failed|fatal):\s*time-?out\s*$)",
+    r"(?:exceeded|expired|reached|occurred|while|waiting|awaiting|after \d))"
+    r"|(?i:\btimeout (?:of )?\d+ ?m?s exceeded\b)|(?i:\bdue to (?:a )?time-?out\b)"
+    r"|(?i:(?:error|failed|fatal|exception):\s*time-?out\s*$)",
     re.MULTILINE,
 )
 

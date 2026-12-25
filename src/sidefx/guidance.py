@@ -42,7 +42,7 @@ def _option(flag: str, value: str | Path | None) -> str:
     """Render ``flag value``, or nothing when the value is unset or carries a credential."""
     if value is None or redact_secrets_in_text(str(value)) != str(value):
         return ""
-    return f" {flag} {shlex.quote(str(value))}"
+    return f" {flag}{'=' if str(value).startswith('-') else ' '}{shlex.quote(str(value))}"
 
 
 def reconcile_command(
@@ -92,9 +92,11 @@ def replay_command(
     actor: str | None = None,
 ) -> str:
     """Shell command that answers a wrapped command from the row of a one-time ID."""
+    # Without its target the ID would not match, and the command would run again.
+    target_flag = _option("--target", target) or " --target <original target>"
     return (
         f"sidefx wrap{_db_flag(db_path)}{_option('--config', config_path)} "
-        f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
+        f"--action-id {shlex.quote(action_id)}{target_flag}"
         f"{_option('--actor', actor)} -- <same command>"
     )
 
