@@ -619,6 +619,8 @@ def test_bare_python_sdk_tool_crash_is_ambiguous() -> None:
         "Error executing tool create_refund",
         "Error executing tool create_refund\n",
         "Error executing tool create_refund: ",
+        "Error executing tool create_refund:",
+        "Error executing tool outer: Error executing tool inner:",
         "Error executing tool outer: Error executing tool inner",
     ):
         assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"

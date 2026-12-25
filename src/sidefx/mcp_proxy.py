@@ -77,7 +77,7 @@ _AMBIGUOUS_ERROR_RE = re.compile(
 # The MCP Python SDK reports an unexpected exception inside a tool as exactly
 # "Error executing tool <name>" and withholds the reason, so the write may have landed.
 # Deliberate tool failures and argument validation errors continue with ": <details>".
-_BARE_TOOL_CRASH_RE = re.compile(r"\s*(?:Error executing tool [^\s:]+(?::\s+|\s*$))+")
+_BARE_TOOL_CRASH_RE = re.compile(r"\s*(?:Error executing tool [^\s:]+(?::\s*|\s*$))+")
 
 # Standard JSON-RPC 2.0 and sidefx application error codes
 JSONRPC_PARSE_ERROR = -32700
