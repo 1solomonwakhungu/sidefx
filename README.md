@@ -67,7 +67,7 @@ sidefx reconcile; sidefx report --format markdown
 
 `sidefx reconcile` exits non-zero while anything is still unresolved, so join the two with `;`, not `&&`.
 
-The journal lives in `.sidefx/journal.db` next to `.sidefx.json` (without a config: at the root of the git repository, or in the current folder outside one), and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` does not pick the journal up. If you point `journal_path` at a folder that already exists, add that folder to `.gitignore` yourself. Use one journal per repository, and never copy `journal.db` without its `-wal` file: the newest rows live there.
+The journal lives in `.sidefx/journal.db` next to `.sidefx.json` (without a config: in the folder you run it from, so run `sidefx init` once at the repository root), and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` does not pick the journal up. If you point `journal_path` at a folder that already exists, add that folder to `.gitignore` yourself. Use one journal per repository, and never copy `journal.db` without its `-wal` file: the newest rows live there.
 
 ---
 
@@ -235,7 +235,7 @@ args = [
 Wrap mutating shell commands (`gh`, `git push`, `curl`, deploy scripts). When `--action-id` is omitted, `sidefx wrap` automatically derives deterministic action IDs for:
 
 - `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or detached `HEAD` — pass `--action-id` for those). A `--dry-run` push is not recorded. A forced push that already landed is refused with exit `75` if someone else has pushed since.
-- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--editor`, `--edit-last`, or `--body-file -` — prefer `--body` or pass `--action-id`). `--web` and `--dry-run` runs are not recorded.
+- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--editor`, `--edit-last`, or `--body-file -` — prefer `--body` or pass `--action-id`). `gh pr create`, and `gh pr comment` without a PR number, also depend on the current commit. `--web` and `--dry-run` runs are not recorded.
 
 Pass `--action-id <id>` to pin a custom ID, or `--random-action-id` when you intentionally want a duplicate write.
 
@@ -274,7 +274,7 @@ sidefx wrap \
        -d '{"release":"v1.4.0"}'
 ```
 
-- Keep `-f`. Without it, `curl` also exits 0 on an HTTP 500, so sidefx records the write as `unknown` and blocks the retry. `-f` does not catch a redirect to a login page.
+- Keep `-f`. Without it, `curl` also exits 0 on an HTTP 500, so sidefx records the write as `unknown` and blocks the retry. Send one URL per command, or add `--fail-early`. `-f` does not catch a redirect to a login page.
 - The content of a file sent with `-d @file` is part of the write: a changed file under the same ID is a payload mismatch (exit `2`).
 - A script that exits non-zero for a reason sidefx does not recognize is recorded as `failed`, and the same ID runs again. Only wrap scripts that are safe to rerun after a clear failure.
 

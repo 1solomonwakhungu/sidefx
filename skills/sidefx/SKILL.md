@@ -120,7 +120,7 @@ sidefx doctor --json              # check PATH, Python >= 3.11, .sidefx.json, jo
 
 ## Limits
 
-- Inside a git repository all folders share the journal at the repository root. Outside one, run `sidefx init` once; otherwise the journal defaults to `<cwd>/.sidefx/journal.db`, and a retry from another directory misses earlier rows.
+- Run from the repo root, or run `sidefx init` once to create `.sidefx.json`; otherwise the journal defaults to `<cwd>/.sidefx/journal.db`, and a retry from another directory will miss earlier rows.
 - `.sidefx.json` preflight rules apply to MCP calls only, not to `sidefx wrap`.
 - Keep `-f` on `curl`: without it an HTTP 500 also exits 0, so the write is recorded as unknown and blocks the retry.
 - Wrapped `gh` commands (and `curl` POSTs to the GitHub REST API) append an HTML comment marker (`<!-- sidefx:id=... -->`) containing only the action ID to the body for crash reconciliation.
