@@ -340,7 +340,13 @@ def handle_session_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
             return 0
 
         print(new_id)
-        if override_env is not None:
+        config_wins = _validate_session_id(effective_config.default_session_id) is not None
+        if config_wins and override_env != ENV_SESSION_ID:
+            print(
+                f"note: default_session_id in {effective_config.source_path} overrides {sess_file}",
+                file=sys.stderr,
+            )
+        elif override_env is not None:
             print(
                 f"note: {override_env} is currently set in your environment and overrides "
                 f"{sess_file}",

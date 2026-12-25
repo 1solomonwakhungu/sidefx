@@ -579,6 +579,9 @@ def writes(tmp_path: Path) -> int:
         "echo 'Post \"https://x\": net/http: timeout awaiting response headers' >&2; exit 1",
         "echo 'AxiosError: timeout of 5000ms exceeded' >&2; exit 1",
         "echo 'httpx.ReadTimeout' >&2; exit 1",
+        "echo 'curl: (52) Empty reply from server' >&2; exit 1",
+        "echo 'httpx.RemoteProtocolError: peer closed connection without sending complete '"
+        "'message body' >&2; exit 1",
         "echo 'HTTP 504 Gateway Timeout' >&2; exit 1",
         "echo 'dial tcp 10.0.0.1:443: i/o timeout' >&2; exit 1",
         "echo 'Error: request timeout' >&2; exit 1",

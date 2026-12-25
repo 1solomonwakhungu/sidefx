@@ -106,6 +106,12 @@ def outcome_unknown_next_steps(
     retry_noun: str = "call",
 ) -> list[str]:
     """Ordered steps that get an agent out of an ``OUTCOME UNKNOWN`` block."""
+    # A random ID is not derived from the call, so only naming it links the repeat to this row.
+    with_id = (
+        f' with `"_sidefx_action_id": "{action_id}"` added to its arguments'
+        if action_id.startswith("mcp-")
+        else ""
+    )
     return [
         f"Do not re-send or reword this {retry_noun}: the earlier attempt may have landed.",
         f"Run `{reconcile_command(action_id, db_path=db_path)}` "
@@ -113,7 +119,7 @@ def outcome_unknown_next_steps(
         "If it reports no reconciler, check for the write yourself with a read-only "
         f"{retry_noun}, then run `{resolve_command(action_id, landed=True, db_path=db_path)}` "
         "(add --ref <url-or-id>), or the same command with `--not-landed` if it is absent.",
-        f"Repeat the original {retry_noun} unchanged: it returns the recorded result, "
+        f"Repeat the original {retry_noun} unchanged{with_id}: it returns the recorded result, "
         "or runs again if you recorded --not-landed.",
     ]
 
@@ -263,11 +269,26 @@ def preflight_denied_message(tool_name: str, summary: str) -> str:
     )
 
 
-def replay_notice(*, tool_name: str, action_id: str, status: str) -> str:
+def upstream_unavailable_message(detail: str) -> str:
+    """Tell the agent that a call never left the proxy and how to get the server back."""
+    return _join_sentence(
+        f"Upstream MCP server unavailable: {detail}",
+        "Nothing was sent. The MCP server process has exited and will not come back by itself: "
+        "restart this MCP server in your client, then repeat the call.",
+    )
+
+
+def replay_notice(*, tool_name: str, action_id: str, status: str, full_result: bool = True) -> str:
     """Text appended to a result that sidefx served from the journal instead of upstream."""
+    what = (
+        "this is the original result"
+        if full_result
+        else "this is not a failure. The full reply is no longer available, only the summary "
+        "saved in the journal"
+    )
     return (
         f"[sidefx] Duplicate call not re-sent: an identical {tool_name} call already ran in "
-        f"this session (action {action_id}, {status}), so this is the original result. "
+        f"this session (action {action_id}, {status}), so {what}. "
         "To run it again on purpose, repeat the call with a unique `_sidefx_action_id` "
         "string argument."
     )

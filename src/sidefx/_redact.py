@@ -26,6 +26,27 @@ _FREE_SECRET_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_|github_pat_|xox[baprs]-|sk[-_]|AKIA|whsec_)[A-Za-z0-9_\-]{8,}"
 )
 _KV_SECRET_RE = re.compile(r"\b([A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)=)\S+")
+_SECRET_NAME = (
+    r"[\w-]{0,40}(?:password|passwd|pwd|secret|(?:api|access|private|account)[_-]?key|[_-]token)"
+)
+# `"password": "x"` in JSON, and `password: x` or `Password=x` in YAML and connection strings.
+_QUOTED_SECRET_RE = re.compile(
+    rf"""(["'](?!\w*page_?token)(?:{_SECRET_NAME}|[\w-]{{0,40}}token)["']\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')""",
+    re.IGNORECASE,
+)
+_NAMED_SECRET_RE = re.compile(
+    rf"""(?<![\w-])(?!\w*page_?token)({_SECRET_NAME}\s{{0,3}}[:=]\s{{0,3}})"""
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,;&"'<]+)""",
+    re.IGNORECASE,
+)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:(?!\w*page_?token)[\w-]{0,40}token|key(?==[^&\s]{16})|sig|signature|auth)=)"
+    r"[^&\s\"'<]+",
+    re.IGNORECASE,
+)
+_SCHEMELESS_USERINFO_RE = re.compile(
+    r"(?<![\w.:/@-])([\w.-]{1,64}):[^\s:@/]{1,256}@(?=[\w.-]{1,253}:\d{1,5}\b)"
+)
 
 
 def _mask_segment(segment: str, *, prefix: str = "") -> str:
@@ -170,6 +191,10 @@ def redact_secrets_in_text(text: str, *, remote_mode: bool = False) -> str:
         out = _AUTH_TOKEN_RE.sub(lambda m: f"{m.group(1)} <redacted>", out)
         out = _FREE_SECRET_TOKEN_RE.sub("<redacted>", out)
         out = _KV_SECRET_RE.sub(r"\1<redacted>", out)
+        out = _QUOTED_SECRET_RE.sub(r'\1"<redacted>"', out)
+        out = _NAMED_SECRET_RE.sub(r"\1<redacted>", out)
+        out = _QUERY_SECRET_RE.sub(r"\1<redacted>", out)
+        out = _SCHEMELESS_USERINFO_RE.sub(r"\1:<redacted>@", out)
         return out
     except Exception:
         return "<redacted>"
