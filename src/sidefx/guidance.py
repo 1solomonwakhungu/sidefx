@@ -209,7 +209,8 @@ def outcome_unknown_cli_hint(
     if pending:
         lines.append(
             "  0. This action is still marked pending. If its command is still running, wait. Use "
-            "the --force-pending commands below only once no process is running it."
+            "the --force-pending commands below only once no process is running it and 30 "
+            "seconds have passed since it ended."
         )
     if has_reconciler and (pending or not retry_can_settle):
         lines.append(

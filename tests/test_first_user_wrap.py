@@ -710,7 +710,7 @@ def test_printed_commands_work_for_a_pending_row(
         )
     assert wrap(db, *command, options=("--action-id", "d1")) == EXIT_OUTCOME_UNKNOWN
     err = capfd.readouterr().err
-    assert "only once no process is running it" in err
+    assert "only once no process is running it and 30 seconds have passed since it ended" in err
     assert main(printed_commands(err, "resolve")[1][1:]) == 0
     assert rows(db)[0].status == ActionStatus.FAILED
 
