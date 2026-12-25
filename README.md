@@ -13,11 +13,11 @@
 **Website:** [sidefx.harlo.dev](https://sidefx.harlo.dev) · **Comparison:** [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/compare) · **PyPI:** [pypi.org/project/sidefx](https://pypi.org/project/sidefx/) · **Ecosystem:** [harlo.dev](https://harlo.dev)
 
 - **Cost & License:** `$0` / Free / MIT Open Source (`v0.1.2`, Updated 2026 — no cloud plan, no telemetry)
-- **LLM Calls:** `0 LLM calls` (no LLM calls — 100% deterministic local execution)
+- **LLM Calls:** `0 LLM calls` (everything runs locally)
 - **Storage:** Local SQLite WAL (`.sidefx/journal.db`, `PRAGMA journal_mode=WAL`, `synchronous=FULL`, `0700`/`0600` POSIX permissions)
 - **Runtime:** Pure Python `>=3.11` standard library (`0` third-party runtime dependencies; CI-tested 3.11–3.13)
 - **Compatibility:** Transparent stdio MCP proxy (`Claude Code`, `Codex`, `Cursor`) + CLI wrapper for `git push`, `gh`, `curl`, and deploy scripts
-- **Verified Proof:** `6/6` chaos scenarios PASS · `0` duplicate remote writes · `100.0%` receipt accuracy (`uvx sidefx eval`) · `~+0.02 ms` MCP read passthrough / `~+8.0 ms` write-ahead
+- **Measured:** `sidefx eval` passes its `6/6` built-in fault scenarios with `0` duplicates in 19 remote writes · `~+0.02 ms` MCP read passthrough / `~+8.0 ms` write-ahead
 
 When an AI agent mutates external state (`gh issue create`, `git push`, MCP `tools/call`, webhooks, payments), two failure modes happen repeatedly:
 
@@ -62,10 +62,12 @@ sidefx wrap -- git push origin feat/retries
 5. Reconcile timeouts and print ground-truth receipts (`sidefx doctor` checks your setup):
 
 ```bash
-sidefx reconcile && sidefx report --format markdown
+sidefx reconcile; sidefx report --format markdown
 ```
 
-The journal lives in `.sidefx/journal.db` next to `.sidefx.json`, and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` never picks the journal up.
+`sidefx reconcile` exits non-zero while anything is still unresolved, so join the two with `;`, not `&&`.
+
+The journal lives in `.sidefx/journal.db` next to `.sidefx.json` (without a config: in the folder you run it from, so run `sidefx init` at the repository root before the first write), and the active session ID is persisted in `.sidefx/current-session`. `sidefx` writes a `.gitignore` into that directory when it creates it, so `git add -A` does not pick the journal up. If you point `journal_path` at a folder that already exists, add that folder to `.gitignore` yourself. Use one journal per repository, and never copy `journal.db` without its `-wal` file: the newest rows live there.
 
 ---
 
@@ -134,7 +136,7 @@ sidefx doctor --json
 
 Wrap any stdio MCP server with `sidefx mcp-proxy [options] -- <upstream_cmd ...>`.
 
-Read-only tools (`get_*`, `list_*`, `read_*`, `search_*`, etc.) and protocol methods (`initialize`, `tools/list`, `resources/list`) pass straight through. Mutating `tools/call` requests pass through preflight guardrails, write a durable `pending` journal row, and are protected against duplicate dispatch on timeout or crash.
+Read-only tools (`get_*`, `list_*`, `read_*`, `search_*`, etc.) and protocol methods (`initialize`, `tools/list`, `resources/list`) are forwarded without a journal row. When a name says nothing about reading or writing, the server's own `readOnlyHint` decides. Mutating `tools/call` requests pass through preflight guardrails, write a durable `pending` journal row, and are protected against duplicate dispatch on timeout or crash.
 
 Clients can pass an explicit `_sidefx_action_id` (stripped before forwarding to the upstream server) or `idempotency_key`, or enable `--deterministic-ids` for session-scoped deduplication.
 
@@ -142,8 +144,8 @@ How action IDs, sessions, and proxy recovery behave:
 
 - **Automatic protocol instructions:** `sidefx mcp-proxy` intercepts the upstream MCP `initialize` response and appends concise protocol guidance to `result.instructions` (covering `_sidefx_action_id`, duplicate-call notices, and `OUTCOME UNKNOWN` recovery), preserving any existing server instructions. Pass `--no-inject-instructions` to disable this.
 - **`--deterministic-ids`** derives the ID from `(session, tool, arguments)`, so a repeated identical call in the same session is answered from the journal and never re-sent. The repeated result ends with a `[sidefx] Duplicate call not re-sent` notice so the agent knows no second write happened. To repeat a call on purpose, the agent adds a unique `_sidefx_action_id` argument.
-- **Stable sessions across restarts:** Unless `--session-id`, `SIDEFX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, or `default_session_id` is set, `sidefx` persists a workspace-scoped session ID in `<journal_dir>/current-session` so deduplication survives proxy restarts. Inspect or rotate it with `sidefx session current` and `sidefx session new`.
-- **Readable default `--target` names:** When `--target` is omitted, wrapper launchers like `npx`, `uvx`, `uv run`, `node`, `python3`, and `docker run` are unwrapped into readable targets (for example, `npx -y @modelcontextprotocol/server-github` becomes `mcp:server-github:<hash>`). You can still pass `--target mcp:github` explicitly for a short fixed name.
+- **Stable sessions across restarts:** Unless `--session-id`, `SIDEFX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, or `default_session_id` is set, `sidefx` persists a workspace-scoped session ID in `<journal_dir>/current-session` so deduplication survives proxy restarts. Inspect or rotate it with `sidefx session current` and `sidefx session new`. A new session (also a new Claude Code session) does not recognize the automatic IDs of MCP and `gh` calls from the old one, even settled ones. Explicit action IDs and `git push` are still recognized. Before you repeat an unknown write there, check whether it landed: `sidefx reconcile` for git and GitHub commands, a read-only call for MCP tools. If it landed, do not repeat it.
+- **Readable default `--target` names:** When `--target` is omitted, wrapper launchers like `npx`, `uvx`, `uv run`, `node`, `python3`, and `docker run` are unwrapped into readable targets (for example, `npx -y @modelcontextprotocol/server-github` becomes `mcp:server-github:<hash>`). The default name depends on the server command, so changing that command makes earlier calls look new. Pass `--target mcp:github` for a short name that stays the same.
 - **Wedged server recovery (`--restart-on-timeout`):** Opt in with `--restart-on-timeout` for single-threaded upstream MCP servers that can wedge permanently past `--timeout`. When enabled, `sidefx` marks the timed-out action `unknown`, probes the server on the next request, terminates the full process group if unresponsive, synthesizes clean errors for any orphaned in-flight requests, and replays the cached `initialize` + `notifications/initialized` handshake transparently so subsequent unrelated calls succeed. (Disabled by default so slow-but-healthy serial servers can finish and reconcile late replies.)
 - **Without `--deterministic-ids` and without an explicit ID**, every call gets a random ID: it is journaled and shows up in receipts, but a retry is not recognized as a duplicate.
 
@@ -232,8 +234,8 @@ args = [
 
 Wrap mutating shell commands (`gh`, `git push`, `curl`, deploy scripts). When `--action-id` is omitted, `sidefx wrap` automatically derives deterministic action IDs for:
 
-- `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or detached `HEAD` — pass `--action-id` for those).
-- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--web`, `--editor`, or `--body-file -` — prefer `--body` or pass `--action-id`).
+- `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or a detached `HEAD` without a refspec — pass `--action-id` for those). A `--dry-run` push is not recorded. A forced push that already landed is refused with exit `75` if someone else has pushed since.
+- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--editor`, `--edit-last`, or `--body-file -` — prefer `--body` or pass `--action-id`). `gh pr create` without `--head`, and `gh pr comment` without a PR number, URL or branch, also depend on the current commit. `--web` and `--dry-run` runs are not recorded.
 
 Pass `--action-id <id>` to pin a custom ID, or `--random-action-id` when you intentionally want a duplicate write.
 
@@ -246,7 +248,8 @@ sidefx wrap \
 ```
 
 - Automatically derives a deterministic session-scoped action ID and injects a compact marker `<!-- sidefx:id=<marker> -->` into the outgoing body.
-- If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the exact created URL with **zero duplicate issues**.
+- For 5 seconds after a lost reply, a retry that finds nothing exits `75`; run it again after that. If the service can take longer to finish the first write, a retry can still write twice. Use a longer `--timeout`, or pass a higher `--min-retry-age` on the retry. `sidefx reconcile` always uses 5 seconds, so for a slow service wait before you run it.
+- If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the URL of the issue that was created instead of posting it again. A changed title or body in the command is a new write. If someone removes the marker from the created issue before the retry, sidefx cannot find it and posts again.
 
 ### Git push (`git push`)
 
@@ -270,6 +273,10 @@ sidefx wrap \
        -H "Content-Type: application/json" \
        -d '{"release":"v1.4.0"}'
 ```
+
+- Keep `-f`. Without it, `curl` also exits 0 on an HTTP 500, so sidefx cannot confirm any write, even a successful one, and records it as `unknown`. An HTTP error with `-f` is recorded as `unknown` too: check it, then use `sidefx resolve`. Send one URL per command, or add `--fail-early`. `-f` does not catch a redirect to a login page.
+- The content of a file sent with `-d @file` is part of the write: a changed file under the same ID is a payload mismatch (exit `2`).
+- A script that exits non-zero for a reason sidefx does not recognize is recorded as `failed`, and the same ID runs again. Only wrap scripts that are safe to rerun after a clear failure.
 
 - If `curl` targets a GitHub REST issues/PRs/comments POST endpoint, `sidefx wrap` also injects the reconciliation marker into the JSON `body` field and verifies `html_url` before marking `confirmed`.
 
@@ -343,6 +350,14 @@ Supported rule fields:
 - Constraints (at least one of `required: true`, `min`, `max`, `allow`, `deny`, `allow_domains`, `deny_domains` is required).
 - `reason`: optional human-readable explanation returned in the JSON-RPC `-32001` denial error.
 
+How rules apply:
+- Rules cover MCP calls that go through `sidefx mcp-proxy`. `sidefx wrap` does not check them.
+- The proxy reads `.sidefx.json` when it starts. Restart it (or your MCP client) after an edit.
+- The nearest `.sidefx.json` wins, up to the root of the git repository. A file in a subfolder replaces the outer one, and a file above the repository is not used.
+- `"tool": "*"` also matches read-only tools.
+- `mcp__github__create_issue` is accepted as a name for `create_issue`, on every proxied server.
+- `min`/`max` accept numbers only, and `allow`/`deny` accept text only. Lists are checked item by item. An argument of another type is denied.
+
 ---
 
 ## Inspecting Status & Reconciling Unknown Outcomes
@@ -376,7 +391,7 @@ sidefx reconcile --action-id issue-fix-retry-loop
 sidefx reconcile --stale-pending-after 60
 ```
 
-`sidefx reconcile` is fail-closed: it only transitions an action to `reconciled` on an exact external match (`found`), and only transitions to `failed` on an exhaustive, un-truncated `not_found`. Any HTTP error, auth error, or pagination truncation leaves the row `unknown`.
+`sidefx reconcile` does not guess: it only transitions an action to `reconciled` on an exact external match (`found`), and only transitions to `failed` on an exhaustive, un-truncated `not_found`. Any HTTP error, auth error, or pagination truncation leaves the row `unknown`.
 
 ### Resolve an action no reconciler can check (`sidefx resolve`)
 
@@ -392,20 +407,20 @@ sidefx resolve --action-id mcp-webhook-7 --not-landed
 
 - `--landed` marks the action `reconciled`; `--not-landed` marks it `failed`, which re-opens the call.
 - The note is stored in the journal row, so receipts show the outcome was a manual attestation (`manually resolved as landed: seen in list_deliveries`).
-- A `pending` action is refused unless you pass `--force-pending`, because a worker may still be running it.
+- A `pending` action is refused unless you pass `--force-pending`, because a worker may still be running it. For the same reason, use `--not-landed` only when the call can no longer finish.
 - If the same action ID exists on several targets, pass `--target` (and `--actor`) to pick one.
 
 ---
 
 ## What the Agent Sees, and What It Should Do
 
-Every blocking error carries its own next steps in the error text, because most MCP clients show the model only the JSON-RPC `message`. The same fields are in `error.data` for programmatic clients.
+A blocked retry carries its next steps in the error text, because most MCP clients show the model only the JSON-RPC `message`. The same fields are in `error.data` for programmatic clients.
 
 | Error | JSON-RPC code / `wrap` exit | Meaning | What to do |
 |---|---|---|---|
-| `OUTCOME UNKNOWN — reconcile before retrying` | `-32002` / exit `75`, `124` on timeout, or child's non-zero code | A write was sent and the reply was lost or ambiguous. It may have landed. | Do not re-send or reword the call. Run the `sidefx reconcile` command from the message. If still `unknown`, verify with a read-only call and run `sidefx resolve --landed` or `--not-landed`. If landed, stop; if not landed, re-run the original command. |
+| `OUTCOME UNKNOWN — reconcile before retrying` | `-32002` / exit `75`, `124` on timeout, the child's non-zero code, or `0` for a `curl` write whose success cannot be seen (no `-f`, or several URLs without `--fail-early`) | A write was sent and the reply was lost or ambiguous. It may have landed. | Do not re-send or reword the call. Run the `sidefx reconcile` command from the message. If still `unknown`, verify with a read-only call and run `sidefx resolve --landed` or `--not-landed`. If landed, stop; if not landed, re-run the original command. |
 | `Preflight check denied tool ...` | `-32001` | A `.sidefx.json` rule rejected an argument. Nothing was sent. | Do not retry unchanged. Change the argument to satisfy the rule, or ask the user. |
-| `Payload mismatch for action ...` | `-32004` / exit `2` | The action ID was already used for a different payload. Nothing was sent. | Use a new action ID for a new write, or repeat the original payload to get the original result. |
+| `Payload mismatch for action ...` | `-32004` / exit `2` | The action ID was already used for a different payload. Nothing was sent. | Use a new action ID for a new write, or repeat the original payload to get the recorded result (a summary, if the proxy restarted since). |
 | `[sidefx] Duplicate call not re-sent` (appended to a normal result) | none | With `--deterministic-ids`, an identical call already ran in this session. | Nothing, unless a second write was intended: then repeat with a unique `_sidefx_action_id`. |
 
 `OUTCOME UNKNOWN` `error.data` example:
@@ -455,7 +470,7 @@ Mutating MCP calls and `sidefx wrap` commands in this repo are journaled by side
 
 ## Ground-Truth Session Receipts (`sidefx report`)
 
-Render an uneditable receipt built strictly from SQLite rows (supports `--format markdown`, `--format text`, and `--format json`):
+Render a receipt from the rows in the journal, not from the agent's memory (supports `--format markdown`, `--format text`, and `--format json`):
 
 ```bash
 sidefx report --format markdown --session-id sess-2026-11-22
@@ -484,7 +499,7 @@ Sample output:
 
 ### Claude Code `Stop` Hook Integration
 
-Print the ready-to-paste Claude Code `Stop` hook snippet (uses `sidefx hook claude-code`, which reads Claude Code's `Stop` stdin JSON `session_id` and `cwd`, stays completely silent when 0 side effects occurred, and emits structured `{"systemMessage": ...}` JSON only when side effects were recorded—highlighting any `pending`/`unknown` actions loudly):
+Print the ready-to-paste Claude Code `Stop` hook snippet (uses `sidefx hook claude-code`, which reads Claude Code's `Stop` stdin JSON `session_id` and `cwd`, stays silent when 0 side effects occurred and its files are readable, and emits structured `{"systemMessage": ...}` JSON only when side effects were recorded—highlighting any `pending`/`unknown` actions loudly):
 
 ```bash
 sidefx init --claude-code
@@ -545,7 +560,7 @@ Latest benchmark results (`uv run sidefx eval`):
 | `preflight_policy_enforcement` | Numeric cap (`amount > 50`), protected branch denylist (`main`), and email domain allow/deny rules through `mcp-proxy` | PASS | **0** | 2/2 | — |
 | `session_receipt_ground_truth` | Mixed CLI + MCP session (`confirmed`, `reconciled`, `failed`, `unknown`) verified against remote server state (JSON & Markdown) | PASS | **0** | 5/5 | **100.0%** |
 
-**Totals:** `6/6 passed` · `0 duplicate remote writes` · `100.0% receipt accuracy` · `13.1s total runtime`
+**Totals:** `6/6 passed` · `0 duplicate remote writes` · `100.0% receipt accuracy` · `13.1s total runtime`. These numbers cover the six scenarios above, not every server or command.
 
 ---
 
@@ -563,7 +578,7 @@ Representative single-run measurements from a git clone via `uv run python evals
 | MCP proxy mutating write-ahead (`create_item`) | 80 | **~8.0 ms** | ~9.9 ms | **~+8.0 ms** median overhead (preflight + 2 durable commits) |
 | MCP proxy duplicate replay (`--deterministic-ids`) | 80 | **~0.044 ms** | ~0.18 ms | Answered from journal; zero upstream calls |
 | CLI bare `/usr/bin/true` baseline | 20 | **~2.1 ms** | ~2.4 ms | Baseline process spawn |
-| CLI `sidefx wrap` (new action) | 20 | **~69 ms** | ~78 ms | **~+67 ms** median overhead (Python startup + WAL commits) |
+| CLI `sidefx wrap` (new action) | 20 | **~69 ms** | ~78 ms | **~+67 ms** median overhead in this run, 70 to 90 ms in later ones (Python startup + WAL commits) |
 | CLI `sidefx wrap` (replayed hit) | 20 | **~55 ms** | ~59 ms | Replayed from journal without spawning child |
 
 Reproduce from a git clone on your own machine:
@@ -581,7 +596,7 @@ uv run python evals/benchmark.py --json
 - **Zero runtime dependencies:** Requires only Python `>=3.11` (`sqlite3`, `json`, `urllib`, `subprocess`, `hashlib`, `uuid`, `argparse`, `threading`, `http.server`). Fast startup, no native compilation, CI-tested on Python 3.11, 3.12, and 3.13.
 - **Durable SQLite WAL journal (`src/sidefx/journal.py`):** Opens with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL` (plus `PRAGMA fullfsync=ON` on macOS), `UNIQUE (actor, target, action_id)`, attempt-fenced `BEGIN IMMEDIATE` state transitions, and owner-only POSIX permissions (`0700` directory, `0600` database, `-wal`/`-shm` sidecars, and `current-session`).
 - **Read-only queries never mutate state:** `sidefx status`, `sidefx report`, and `sidefx reconcile --dry-run` open SQLite in strict read-only URI mode (`mode=ro`, `PRAGMA query_only=ON`).
-- **Sanitized receipts & redacted errors:** ANSI escape sequences, BiDi/control characters, and Markdown link/heading injection payloads are stripped and code-fenced before rendering; inline URL credentials, query strings, token-like webhook path segments, and `Bearer`/`Basic` tokens are redacted before persisting targets or stderr error details.
+- **Sanitized receipts & redacted errors:** ANSI escape sequences, BiDi/control characters, and Markdown link/heading injection payloads are stripped and code-fenced before rendering; inline URL credentials, query strings, token-like webhook path segments, `Bearer`/`Basic` tokens, and common `password`/`secret`/`api_key` pairs are redacted before persisting reply summaries or stderr error details. A target taken from a URL is redacted the same way, but a name you pass with `--target` is mostly stored as typed, so never put a secret in it. Pattern matching cannot catch every secret, so treat the journal as private.
 
 ---
 
@@ -600,8 +615,8 @@ Full interactive guide: [sidefx.harlo.dev/compare](https://sidefx.harlo.dev/comp
 ### When NOT to use `sidefx`
 
 - **Distributed multi-host workflows & sagas:** `sidefx` writes to a single local SQLite WAL file per workspace. Use **Temporal** (or a server-backed workflow engine) for cross-host workers and multi-day sagas.
-- **Prompt tracing, token costs, or LLM evals:** `sidefx` makes `0` LLM calls and never records prompts, completions, or raw payloads. Pair it with **LangSmith** or **Langfuse** for model observability.
-- **Local-only or read-only developer commands:** Do not wrap `git commit`, `pytest`, builds, or read-only queries (`sidefx wrap` adds `~+67 ms` of startup + WAL overhead).
+- **Prompt tracing, token costs, or LLM evals:** `sidefx` makes `0` LLM calls and does not record prompts or completions. It stores a hash of each call's arguments, plus the first 1,000 characters of an MCP reply or the last error line. Pair it with **LangSmith** or **Langfuse** for model observability.
+- **Local-only or read-only developer commands:** Do not wrap `git commit`, `pytest`, builds, or read-only queries (`sidefx wrap` adds roughly 70 to 90 ms per command).
 - **Hands-free reconciliation for arbitrary SaaS APIs:** Built-in read-only reconcilers currently cover `git push` and GitHub issues, PRs, and comments. For Stripe, Linear, Slack, or custom webhooks, `sidefx` still blocks blind retries with `OUTCOME UNKNOWN` (`-32002`), but requires running `sidefx resolve --landed|--not-landed` after checking the remote API.
 
 ---

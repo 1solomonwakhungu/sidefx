@@ -51,7 +51,7 @@ export const SPEC_TABLE_ROWS: SpecTableRow[] = [
     attribute: "LLM Calls",
     specification: "0 LLM calls",
     details:
-      "Fully deterministic local execution. Preflight guardrails, journaling, reconciliation, and receipts never call an LLM.",
+      "Everything runs locally. Preflight guardrails, journaling, reconciliation, and receipts never call an LLM.",
   },
   {
     attribute: "Storage Engine",
@@ -93,17 +93,17 @@ export const SPEC_TABLE_ROWS: SpecTableRow[] = [
     attribute: "Measured Latency",
     specification: "~+0.02 ms MCP read passthrough · ~+8.0 ms MCP write-ahead · ~0.044 ms replay",
     details:
-      "Single-run benchmark (evals/benchmark.py, macOS arm64, Python 3.13.14, SQLite 3.53.1) with fullfsync WAL durability enabled; CLI wrap adds ~+67 ms.",
+      "Single-run benchmark (evals/benchmark.py, macOS arm64, Python 3.13.14, SQLite 3.53.1) with fullfsync WAL durability enabled. Later runs put CLI wrap at 70 to 90 ms.",
   },
   {
     attribute: "Chaos Verification",
-    specification: "6/6 chaos scenarios PASS · 0 duplicate remote writes · 100.0% receipt accuracy",
+    specification: "6/6 built-in chaos scenarios PASS · 0 duplicate remote writes · 100.0% receipt accuracy",
     details:
       "Self-contained fault-injection suite (uvx sidefx eval) across mock GitHub HTTP, bare git pre/post-receive hooks, subprocess MCP server, and 4 concurrent OS workers.",
   },
   {
     attribute: "Privacy & Security",
-    specification: "SHA-256 hashes only · Secret redaction · 0700 / 0600 POSIX permissions",
+    specification: "Arguments stored as SHA-256 hashes · Secret redaction · 0700 / 0600 POSIX permissions",
     details:
       "Never stores raw CLI argv or raw MCP tool arguments. Redacts URL credentials, webhook tokens, and Bearer/API keys; writes .sidefx/.gitignore automatically.",
   },
@@ -204,12 +204,12 @@ export const WHEN_NOT_TO_USE: TradeoffItem[] = [
   {
     title: "Prompt tracing, token costs, or LLM evals",
     description:
-      "sidefx intentionally makes 0 LLM calls and never records prompts, completions, or raw payloads. Pair it with LangSmith or Langfuse when you need model observability.",
+      "sidefx intentionally makes 0 LLM calls and does not record prompts or completions. It stores a hash of each call's arguments and a short summary of the reply. Pair it with LangSmith or Langfuse when you need model observability.",
   },
   {
     title: "Local-only or read-only developer commands",
     description:
-      "Do not wrap git commit, pytest, builds, or read-only lookups. sidefx adds ~+67 ms of CLI startup overhead and is built specifically for external mutations that must not fire twice.",
+      "Do not wrap git commit, pytest, builds, or read-only lookups. sidefx adds roughly 70 to 90 ms per command and is built specifically for external mutations that must not fire twice.",
   },
   {
     title: "Automatic reconciliation for arbitrary SaaS APIs",
@@ -236,7 +236,7 @@ export const QUICKSTART_60S_STEPS: QuickStartStep[] = [
     step: "02",
     title: "Initialize workspace config & guardrails",
     command: "cd your-repo && sidefx init",
-    note: "Writes .sidefx.json and prepares .sidefx/journal.db (local SQLite WAL, 0700/0600 permissions, auto-.gitignore).",
+    note: "Writes .sidefx.json. The first write creates .sidefx/journal.db (local SQLite WAL, 0700/0600 permissions, auto-.gitignore).",
   },
   {
     step: "03",
@@ -247,7 +247,7 @@ export const QUICKSTART_60S_STEPS: QuickStartStep[] = [
   {
     step: "04",
     title: "Reconcile timeouts & print ground-truth receipts",
-    command: "sidefx reconcile && sidefx report --format markdown",
+    command: "sidefx reconcile; sidefx report --format markdown",
     note: "Recovers lost refs read-only and prints a verifiable session receipt strictly from SQLite (mode=ro, 0 LLM calls).",
   },
 ];
@@ -535,7 +535,7 @@ sidefx wrap \\
     copyLabel: "Copy sample",
     summary:
       "Render compact Markdown, plain-text, or JSON receipts strictly from SQLite rows opened in read-only URI mode (mode=ro, PRAGMA query_only=ON).",
-    note: "Wire Claude Code's Stop hook with sidefx init --claude-code --write: silent when 0 writes occurred, loud warning whenever pending/unknown actions remain.",
+    note: "Wire Claude Code's Stop hook with sidefx init --claude-code --write: silent when there is nothing to report, loud warning whenever pending/unknown actions remain or its files cannot be read.",
     code: `## sidefx Session Receipt
 - **Session:** \`sess-2026-11-22\`
 - **Journal:** \`/path/to/repo/.sidefx/journal.db\`
@@ -646,7 +646,7 @@ export const ARCHITECTURE_CARDS: ArchitectureCard[] = [
       "Renders Markdown, plain-text, or JSON summaries directly from durable SQLite rows rather than compressed model memory.",
     highlights: [
       "Strict read-only SQLite URI (mode=ro + PRAGMA query_only=ON)",
-      "sidefx hook claude-code stays completely silent at 0 writes",
+      "sidefx hook claude-code stays silent when there is nothing to report",
       "Surfaces loud warnings whenever pending or unknown rows exist",
     ],
   },
@@ -658,7 +658,7 @@ export const ARCHITECTURE_CARDS: ArchitectureCard[] = [
     chipTone: "mint",
     title: "Privacy & Security Hardening",
     description:
-      "Built for real credentials and untrusted remote output: never persists raw tool arguments and strips secrets before writing targets, snippets, or errors.",
+      "Built for real credentials and untrusted remote output: stores hashes instead of tool arguments and strips common secret formats before writing targets, snippets, or errors.",
     highlights: [
       "Stores SHA-256 argument/argv hashes instead of raw payloads",
       "Redacts URL credentials, webhook tokens, Bearer/Basic & API keys",
@@ -678,7 +678,7 @@ export interface ContractRow {
 export const CONTRACT_ROWS: ContractRow[] = [
   {
     error: "OUTCOME UNKNOWN — reconcile before retrying",
-    code: "-32002 · exit 75 / 124 / child code",
+    code: "-32002 · exit 75 / 124 / child code / 0 for curl without -f",
     codeTone: "danger",
     meaning:
       "A write was sent and the reply was lost or ambiguous. It may have landed on the remote service.",
@@ -700,7 +700,7 @@ export const CONTRACT_ROWS: ContractRow[] = [
     meaning:
       "The action ID was already used for a different payload. Nothing was sent.",
     action:
-      "Use a new action ID for a new write, or repeat the original payload to receive the original result.",
+      "Use a new action ID for a new write, or repeat the original payload to receive the recorded result.",
   },
   {
     error: "[sidefx] Duplicate call not re-sent",
@@ -929,7 +929,7 @@ export const BENCHMARK_ROWS: BenchmarkRow[] = [
     n: 20,
     median: "~69 ms",
     p95: "~78 ms",
-    notes: "~+67 ms median overhead (Python startup + WAL commits)",
+    notes: "~+67 ms median overhead in this run, 70 to 90 ms in later ones (Python startup + WAL commits)",
   },
   {
     operation: "CLI sidefx wrap (replayed hit)",
@@ -949,7 +949,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "How does sidefx compare to raw Claude Code or Codex hooks?",
     answer:
-      "Raw Claude Code and Codex hooks run shell commands around tool events, but they do not provide an atomic write-ahead SQLite journal, payload-hash verification, cross-process race locking, or read-only crash reconciliation. sidefx complements hooks: it protects mutating stdio MCP calls and CLI commands with write-ahead idempotency, and ships a ready-to-wire Claude Code Stop hook (sidefx hook claude-code) that prints ground-truth receipts from SQLite and stays silent when 0 external writes occurred.",
+      "Raw Claude Code and Codex hooks run shell commands around tool events, but they do not provide an atomic write-ahead SQLite journal, payload-hash verification, cross-process race locking, or read-only crash reconciliation. sidefx complements hooks: it protects mutating stdio MCP calls and CLI commands with write-ahead idempotency, and ships a ready-to-wire Claude Code Stop hook (sidefx hook claude-code) that prints ground-truth receipts from SQLite and stays silent when there is nothing to report.",
   },
   {
     question: "When should I use Temporal instead of sidefx?",
@@ -979,6 +979,6 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "Does sidefx store raw payloads or secrets in .sidefx/journal.db?",
     answer:
-      "No. The journal stores SHA-256 hashes of tool arguments and CLI argv rather than raw payloads. Before persisting targets, MCP snippets, or stderr diagnostics, sidefx redacts inline URL credentials across RFC 3986 schemes, query strings, token-like webhook path segments, Bearer/Basic/token headers, known API key prefixes (ghp_, github_pat_, xoxb-, sk-/sk_, AKIA, whsec_), and *_TOKEN/*_SECRET/*_KEY/*_PASSWORD pairs. On POSIX systems, .sidefx/ is created with 0700 permissions, journal.db, -wal/-shm sidecars, and current-session with 0600, symlinks at journal.db are rejected, and sidefx writes a .gitignore inside .sidefx/ so git add -A never picks up the journal.",
+      "Not the arguments: the journal stores SHA-256 hashes of tool arguments and CLI argv. It does keep the first 1,000 characters of an MCP reply and the last error line, so treat it as private. A name passed with --target is mostly stored as typed, so keep secrets out of it. Before persisting URL targets, MCP snippets, or stderr diagnostics, sidefx redacts inline URL credentials across RFC 3986 schemes, query strings, token-like webhook path segments, Bearer/Basic/token headers, known API key prefixes (ghp_, github_pat_, xoxb-, sk-/sk_, AKIA, whsec_), and *_TOKEN/*_SECRET/*_KEY/*_PASSWORD pairs. On POSIX systems, .sidefx/ is created with 0700 permissions, journal.db, -wal/-shm sidecars, and current-session with 0600, symlinks at journal.db are rejected, and sidefx writes a .gitignore inside .sidefx/ so git add -A does not pick up the journal.",
   },
 ];
