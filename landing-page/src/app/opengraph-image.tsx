@@ -77,7 +77,7 @@ export default function OpenGraphImage() {
               borderRadius: 9999,
             }}
           >
-            v0.1.3 · Zero-LLM · Python 3.11+ stdlib
+            v0.1.4 · Zero-LLM · Python 3.11+ stdlib
           </div>
         </div>
 
