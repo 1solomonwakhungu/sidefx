@@ -2325,7 +2325,8 @@ class MCPProxy:
 
         # Transparently replay the MCP initialize + notifications/initialized handshake.
         if self._saw_initialize:
-            reinit_timeout = max(5.0, min(30.0, self._timeout_seconds))
+            # Giving up here leaves the client without a server for good, so wait generously.
+            reinit_timeout = 30.0
             reinit_resp = self._send_internal_request(
                 "initialize", self._cached_init_params, timeout=reinit_timeout
             )

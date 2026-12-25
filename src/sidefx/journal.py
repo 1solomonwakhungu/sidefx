@@ -330,24 +330,35 @@ def resolve_db_path(
         raw = str(db_path).strip()
         if not raw:
             raise ValueError("db_path must not be empty")
-        return Path(raw).expanduser()
+        return _expand_db_path(raw, "--db")
 
     env_val = os.environ.get(ENV_DB_PATH, "").strip()
     if env_val:
-        return Path(env_val).expanduser()
+        return _expand_db_path(env_val, ENV_DB_PATH)
 
     base = cwd if cwd is not None else Path.cwd()
     if config is not None:
         if config.journal_path is not None:
-            configured = Path(config.journal_path).expanduser()
+            anchor = config.source_path.parent if config.source_path is not None else base
+            configured = _expand_db_path(config.journal_path, "journal_path", anchor)
             if not configured.is_absolute():
-                anchor = config.source_path.parent if config.source_path is not None else base
                 return anchor / configured
             return configured
         if config.source_path is not None:
             return config.source_path.parent / DEFAULT_DB_RELATIVE_PATH
 
     return base / DEFAULT_DB_RELATIVE_PATH
+
+
+def _expand_db_path(raw: str, source: str, anchor: Path = Path()) -> Path:
+    """Expand ``~`` and refuse a literal ``$HOME/...``, which would create a ``$HOME`` folder."""
+    path = Path(raw).expanduser()
+    if raw.startswith("$") and not (anchor / path).parent.exists():
+        raise ValueError(
+            f"{source} {raw!r} starts with a variable that was not expanded; "
+            "use an absolute path or one that starts with ~/"
+        )
+    return path
 
 
 def _write_journal_gitignore(journal_dir: Path) -> None:
@@ -357,11 +368,17 @@ def _write_journal_gitignore(journal_dir: Path) -> None:
     ``git add -A`` must not sweep it into a commit. Best effort: a read-only or exotic
     filesystem must never stop the journal from opening.
     """
+    # Written through a temporary name, so a kill cannot leave an empty file behind.
     with suppress(OSError):
-        (journal_dir / ".gitignore").write_text(
+        tmp_path = journal_dir / f".gitignore.{os.getpid()}.tmp"
+        tmp_path.write_text(
             "# Created by sidefx: the effects journal is local state, not source.\n*\n",
             encoding="utf-8",
         )
+        try:
+            os.replace(tmp_path, journal_dir / ".gitignore")
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _utc_now() -> str:
