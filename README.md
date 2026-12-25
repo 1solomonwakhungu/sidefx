@@ -234,8 +234,8 @@ args = [
 
 Wrap mutating shell commands (`gh`, `git push`, `curl`, deploy scripts). When `--action-id` is omitted, `sidefx wrap` automatically derives deterministic action IDs for:
 
-- `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or detached `HEAD` — pass `--action-id` for those).
-- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--web`, `--editor`, or `--body-file -` — prefer `--body` or pass `--action-id`).
+- `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or detached `HEAD` — pass `--action-id` for those). A `--dry-run` push is not recorded. A forced push that already landed is refused with exit `75` if someone else has pushed since.
+- `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--editor`, `--edit-last`, or `--body-file -` — prefer `--body` or pass `--action-id`). `--web` and `--dry-run` runs are not recorded.
 
 Pass `--action-id <id>` to pin a custom ID, or `--random-action-id` when you intentionally want a duplicate write.
 
@@ -248,6 +248,7 @@ sidefx wrap \
 ```
 
 - Automatically derives a deterministic session-scoped action ID and injects a compact marker `<!-- sidefx:id=<marker> -->` into the outgoing body.
+- sidefx waits 5 seconds after a lost reply before it takes "not found" as an answer. If the service can be slower than that, use a longer `--timeout` or raise `--min-retry-age`; otherwise a retry can still write twice.
 - If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the URL of the issue that was created instead of posting it again. A changed title or body in the command is a new write. If someone removes the marker from the created issue before the retry, sidefx cannot find it and posts again.
 
 ### Git push (`git push`)
@@ -273,7 +274,8 @@ sidefx wrap \
        -d '{"release":"v1.4.0"}'
 ```
 
-- Keep `-f`. Without it, `curl` exits 0 on an HTTP 500 and the write is recorded as confirmed.
+- Keep `-f`. Without it, `curl` also exits 0 on an HTTP 500, so sidefx records the write as `unknown` and blocks the retry. `-f` does not catch a redirect to a login page.
+- The content of a file sent with `-d @file` is part of the write: a changed file under the same ID is a payload mismatch (exit `2`).
 - A script that exits non-zero for a reason sidefx does not recognize is recorded as `failed`, and the same ID runs again. Only wrap scripts that are safe to rerun after a clear failure.
 
 - If `curl` targets a GitHub REST issues/PRs/comments POST endpoint, `sidefx wrap` also injects the reconciliation marker into the JSON `body` field and verifies `html_url` before marking `confirmed`.
@@ -405,7 +407,7 @@ sidefx resolve --action-id mcp-webhook-7 --not-landed
 
 - `--landed` marks the action `reconciled`; `--not-landed` marks it `failed`, which re-opens the call.
 - The note is stored in the journal row, so receipts show the outcome was a manual attestation (`manually resolved as landed: seen in list_deliveries`).
-- A `pending` action is refused unless you pass `--force-pending`, because a worker may still be running it.
+- A `pending` action is refused unless you pass `--force-pending`, because a worker may still be running it. For the same reason, use `--not-landed` only when the call can no longer finish.
 - If the same action ID exists on several targets, pass `--target` (and `--actor`) to pick one.
 
 ---
@@ -416,7 +418,7 @@ A blocked retry carries its next steps in the error text, because most MCP clien
 
 | Error | JSON-RPC code / `wrap` exit | Meaning | What to do |
 |---|---|---|---|
-| `OUTCOME UNKNOWN — reconcile before retrying` | `-32002` / exit `75`, `124` on timeout, or child's non-zero code | A write was sent and the reply was lost or ambiguous. It may have landed. | Do not re-send or reword the call. Run the `sidefx reconcile` command from the message. If still `unknown`, verify with a read-only call and run `sidefx resolve --landed` or `--not-landed`. If landed, stop; if not landed, re-run the original command. |
+| `OUTCOME UNKNOWN — reconcile before retrying` | `-32002` / exit `75`, `124` on timeout, the child's non-zero code, or `0` for a `curl` write without `-f` | A write was sent and the reply was lost or ambiguous. It may have landed. | Do not re-send or reword the call. Run the `sidefx reconcile` command from the message. If still `unknown`, verify with a read-only call and run `sidefx resolve --landed` or `--not-landed`. If landed, stop; if not landed, re-run the original command. |
 | `Preflight check denied tool ...` | `-32001` | A `.sidefx.json` rule rejected an argument. Nothing was sent. | Do not retry unchanged. Change the argument to satisfy the rule, or ask the user. |
 | `Payload mismatch for action ...` | `-32004` / exit `2` | The action ID was already used for a different payload. Nothing was sent. | Use a new action ID for a new write, or repeat the original payload to get the recorded result (a summary, if the proxy restarted since). |
 | `[sidefx] Duplicate call not re-sent` (appended to a normal result) | none | With `--deterministic-ids`, an identical call already ran in this session. | Nothing, unless a second write was intended: then repeat with a unique `_sidefx_action_id`. |
@@ -497,7 +499,7 @@ Sample output:
 
 ### Claude Code `Stop` Hook Integration
 
-Print the ready-to-paste Claude Code `Stop` hook snippet (uses `sidefx hook claude-code`, which reads Claude Code's `Stop` stdin JSON `session_id` and `cwd`, stays silent when 0 side effects occurred, and emits structured `{"systemMessage": ...}` JSON only when side effects were recorded—highlighting any `pending`/`unknown` actions loudly):
+Print the ready-to-paste Claude Code `Stop` hook snippet (uses `sidefx hook claude-code`, which reads Claude Code's `Stop` stdin JSON `session_id` and `cwd`, stays silent when 0 side effects occurred and its files are readable, and emits structured `{"systemMessage": ...}` JSON only when side effects were recorded—highlighting any `pending`/`unknown` actions loudly):
 
 ```bash
 sidefx init --claude-code
