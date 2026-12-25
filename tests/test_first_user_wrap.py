@@ -600,6 +600,9 @@ def writes(tmp_path: Path) -> int:
         "echo 'Error: request timeout' >&2; exit 1",
         "echo 'java.io.InterruptedIOException: timeout' >&2; exit 1",
         "echo 'npm error code ERR_SOCKET_TIMEOUT' >&2; exit 1",
+        "echo 'AbortError: This operation was aborted' >&2; exit 1",
+        "echo 'Error: Request aborted' >&2; exit 1",
+        "echo 'unexpected EOF' >&2; exit 1",
         "echo 'Error from server (Timeout): the request may still be processing' >&2; exit 1",
     ],
 )
@@ -627,6 +630,10 @@ def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str)
         "Error: no VERSION\n  -timeout duration\n    \trequest timeout",
         "    except requests.exceptions.ReadTimeout:\nNameError: name 'ReadTimeout' is not defined",
         "error: REQUEST_TIMEOUT is not set",
+        "Using gateway timeout 60 seconds\nerror: VERSION file is missing",
+        "release.env: line 2: unexpected EOF while looking for matching quote",
+        "error: VERSION file is missing. Operation aborted.",
+        "Error: cancelled",
     ],
 )
 def test_script_with_an_ordinary_error_can_be_repeated(tmp_path: Path, error: str) -> None:

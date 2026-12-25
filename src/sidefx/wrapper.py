@@ -1418,7 +1418,7 @@ _TIMEOUT_EVENT_RE = re.compile(
     r"\b[A-Za-z]*(?:Time[Oo]ut(?:Error|Exception|Expired)"
     r"|(?:Read|Write|Request|Socket|Network)Timeout)\b(?!'|:\s*$)"
     r"|\bTimeout::Error\b|\(Timeout\)|\.Timeout of \d|\b(?:UND_)?ERR_[A-Z_]*TIMEOUT\b"
-    r"|(?i:\b(?:i/o|gateway) time-?out\b)"
+    r"|(?i:\b(?:i/o|gateway) time-?out\b(?!\s*[=:(]?\s*\d))"
     r"|(?i:(?:^|:\s|\b\d{3}\s|^upstream )"
     r"(?:read|write|request|response|connection|socket|network|operation) time-?out[.\"']*\s*$)"
     r"|(?i:\b(?:read|write|request|response|connection|socket|network|operation)"
@@ -1431,10 +1431,21 @@ _TIMEOUT_EVENT_RE = re.compile(
 )
 
 
+# Wording that means a lost reply in an MCP error, but not in a script's own output: a shell
+# syntax error, "Operation aborted.", or an answer of "n" to a prompt.
+_NOT_A_LOST_REPLY_RE = re.compile(
+    r"(?i:unexpected eof while (?:looking|parsing))"
+    r"|(?i:(?<!connection )(?<!request )(?<!stream )(?<!body )(?<! was )(?<! been )\baborted\b)"
+    r"|(?i:^(?:error:\s*)?cancell?ed\.?\s*$)"
+    r"|(?i:(?<![a-z])[a-z_-]*time[\s-]?out)",
+    re.MULTILINE,
+)
+
+
 def _reports_lost_reply(stderr: str) -> bool:
     tail = stderr[-_STDERR_TAIL_CHARS:]
     return _TIMEOUT_EVENT_RE.search(tail) is not None or _is_ambiguous_error_text(
-        re.sub(r"(?i)(?<![a-z])[a-z_-]*time[\s-]?out", "", tail)
+        _NOT_A_LOST_REPLY_RE.sub("", tail)
     )
 
 
