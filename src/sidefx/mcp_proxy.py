@@ -58,6 +58,7 @@ _MAX_CONFIRMED_CACHE_ENTRIES = 256
 _MAX_CONFIRMED_CACHE_BYTES = 8 * 1024 * 1024  # 8 MiB total in-memory replay cache budget
 _MAX_SINGLE_CACHE_BYTES = 1 * 1024 * 1024  # Skip caching individual responses > 1 MiB
 _SHUTDOWN_GRACE_SECONDS = 2.0
+_TERMINATED_WAIT_SECONDS = 5.0
 _MAX_REF_LENGTH = 500
 _MAX_SUMMARY_LENGTH = 1000
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
@@ -76,7 +77,7 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     r"(?:operation|request|stream|response\s+body)\b.{0,200}\baborted|"
     # A bare "canceled", "terminated" or "internal error" gives no reason at all.
     r"request\s+(?:was\s+)?cancell?ed|"
-    r"(?:^|:\s*)(?:cancell?ed|terminated|internal\s+error)\.?\s*$|"
+    r"(?:^|(?<!status)(?<!state):\s*)(?:cancell?ed|terminated|internal\s+error)\.?\s*$|"
     r"internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out|"
     r"(?:http(?:\s+(?:error|status))?|status(?:\s+code)?|returned)\s*:?\s*5\d\d\b(?!\s+\w+s\b)|"
     # MCP SDKs validate the output only after the tool has run.
@@ -1547,7 +1548,7 @@ class MCPProxy:
             hinted = tool_name in self._read_only_hint_tools
         return hinted and classify_known_tool(tool_name, self._config) is None
 
-    def _mark_unstructured_replay(self, tool_name: str, result: dict[str, Any]) -> None:
+    def _mark_unstructured_replay(self, tool_name: str, result: dict[str, Any]) -> bool:
         """Keep SDK clients from rejecting a replay that lost its ``structuredContent``.
 
         They raise for a tool with an output schema unless the result is an error, and the
@@ -1557,6 +1558,8 @@ class MCPProxy:
             has_schema = tool_name in self._output_schema_tools
         if has_schema and "structuredContent" not in result:
             result["isError"] = True
+            return True
+        return False
 
     def _stderr_pump_loop(self, upstream_stderr: BinaryIO) -> None:
         write_failed = False
@@ -1607,7 +1610,9 @@ class MCPProxy:
             self._write_client_bytes(_build_cached_response_frame(client_id, cached_bytes))
             return
         result = _build_replay_result(record)
-        self._mark_unstructured_replay(record.tool_name, result)
+        if self._mark_unstructured_replay(record.tool_name, result):
+            # Shown as an error, so it needs the text that says it is not a failure.
+            result = {**_result_with_replay_notice(record, None), "isError": True}
         self._send_client_message(_jsonrpc_result_response(client_id, result))
 
     def _is_action_active_on_upstream(self, action_id: str) -> tuple[bool, bool]:
@@ -2503,8 +2508,12 @@ class MCPProxy:
                     if raw_line is None:
                         break
                     self._handle_client_line(raw_line, overflowed)
-            finally:
+            except _ProxyTerminated:
+                raise  # Do not wait for calls in flight; they may take the whole timeout.
+            except BaseException:
                 self._shutdown()
+                raise
+            self._shutdown()
         except _ProxyTerminated as exc:
             # The server runs in its own process group, so it would outlive the proxy. Stopping
             # it also settles calls still in flight as `unknown`.
@@ -2512,19 +2521,26 @@ class MCPProxy:
                 proc, pgid = self._proc, self._proc_pgid
             if proc is not None:
                 _kill_upstream_tree(proc, pgid)
-            self._shutdown()
+            if not self._shutdown(max_wait=_TERMINATED_WAIT_SECONDS):
+                # A client that stopped reading stdout blocks the writer thread for good, and
+                # Python cannot exit normally while that thread holds the stdout lock.
+                os._exit(128 + exc.signum)
             return 128 + exc.signum
 
         with self._state_lock:
             return 1 if self._reader_fatal_error else 0
 
-    def _shutdown(self) -> None:
+    def _shutdown(self, *, max_wait: float = math.inf) -> bool:
+        """Settle calls in flight and stop the server; ``False`` if ``max_wait`` ran out."""
+        deadline = time.monotonic() + max_wait
         # Wait for in-flight intercepted mutations AND active timer/response finalizers
         # to finish writing SQLite and client responses before closing upstream stdin.
         with self._pending_cond:
             while (
                 self._pending_mutations and not self._upstream_closed
             ) or self._active_finalizers > 0:
+                if time.monotonic() >= deadline:
+                    return False
                 self._pending_cond.wait(timeout=0.5)
             proc = self._proc
             pgid = self._proc_pgid
@@ -2560,6 +2576,8 @@ class MCPProxy:
                     entry.timer.cancel()
             self._pending_mutations.clear()
             while self._active_finalizers > 0:
+                if time.monotonic() >= deadline:
+                    return False
                 self._pending_cond.wait(timeout=0.5)
 
         if proc is not None:
@@ -2569,6 +2587,7 @@ class MCPProxy:
             if proc.stderr is not None and (stderr_thread is None or not stderr_thread.is_alive()):
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
+        return True
 
 
 def _positive_finite_float(raw: str) -> float:

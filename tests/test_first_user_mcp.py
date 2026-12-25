@@ -156,6 +156,8 @@ def test_lost_reply_text_blocks_the_retry(tmp_path: Path, text: str) -> None:
         "amount must be positive",
         "Order 503 not found",
         "subscription is already cancelled for this user",
+        "Cannot refund order 12: current status: cancelled",
+        "Invalid transition from state: terminated",
         "order 12 was not found in 500 rows",
         "getaddrinfo ENOTFOUND api.example",
         "connect ECONNREFUSED 127.0.0.1:1",
@@ -283,6 +285,71 @@ def test_sigterm_stops_the_mcp_server_too(tmp_path: Path, close_stdin_first: boo
         if server_pid:
             with contextlib.suppress(OSError):
                 os.kill(server_pid, signal.SIGKILL)
+
+
+_BUSY_SERVER = """
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    print("started", file=sys.stderr, flush=True)
+    if {big}:
+        text = "x" * 400_000
+        reply = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"content": text}}}}
+        print(json.dumps(reply), flush=True)
+    time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("client_stopped_reading", [False, True])
+def test_sigterm_does_not_wait_for_a_write_in_flight(
+    tmp_path: Path, client_stopped_reading: bool
+) -> None:
+    script = tmp_path / "busy.py"
+    script.write_text(_BUSY_SERVER.format(big=client_stopped_reading), encoding="utf-8")
+    db = tmp_path / "j.db"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "sidefx", "--db", str(db), "mcp-proxy", "--"]
+        + [sys.executable, str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=tmp_path,
+    )
+    try:
+        assert proc.stdin is not None
+        assert proc.stderr is not None
+        proc.stdin.write(json.dumps(_call("create_a", 1)).encode() + b"\n")
+        proc.stdin.flush()
+        assert b"started" in proc.stderr.readline()
+        if client_stopped_reading:
+            time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 128 + signal.SIGTERM
+    finally:
+        proc.kill()
+        proc.communicate()
+    with Journal.open_readonly(db) as journal:
+        (row,) = journal.list_actions()
+    assert row.status.value == ("confirmed" if client_stopped_reading else "unknown")
+
+
+def test_replay_of_an_explicit_id_shown_as_an_error_says_it_is_not_a_failure(
+    tmp_path: Path,
+) -> None:
+    reply = {
+        "result": {
+            "content": [{"type": "text", "text": "made 7"}],
+            "structuredContent": {"id": 7},
+        }
+    }
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    call = _call("create_thing", 2, name="a", _sidefx_action_id="order-1")
+    _run_proxy(tmp_path, reply, listing, call)
+    responses, _ = _run_proxy(tmp_path, reply, listing, call)
+    result = next(r for r in responses if r["id"] == 2)["result"]
+    assert result["isError"] is True
+    assert "not a failure" in json.dumps(result)
 
 
 def test_unknown_outcome_with_a_random_id_names_the_id_to_repeat(tmp_path: Path) -> None:
