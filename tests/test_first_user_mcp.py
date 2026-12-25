@@ -296,7 +296,7 @@ for line in sys.stdin:
         text = "x" * 400_000
         reply = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"content": text}}}}
         print(json.dumps(reply), flush=True)
-    time.sleep(60)
+    time.sleep(15)
 """
 
 
@@ -379,6 +379,9 @@ def test_unknown_outcome_with_a_random_id_names_the_id_to_repeat(tmp_path: Path)
         ("find-one-and-update", ToolKind.MUTATE),
         ("find_one_and_update", ToolKind.MUTATE),
         ("fetchEmailAndArchive", ToolKind.MUTATE),
+        ("findByIDAndUpdate", ToolKind.MUTATE),
+        ("mcp__db__getPDFAndSend", ToolKind.MUTATE),
+        ("listAPIKeys", ToolKind.READ),
         ("getOrStartSession", ToolKind.MUTATE),
         ("showNotification", ToolKind.MUTATE),
         ("read-only-db__run_sql", ToolKind.MUTATE),

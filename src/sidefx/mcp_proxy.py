@@ -778,7 +778,7 @@ class _ProxyTerminated(BaseException):
 
 def _raise_proxy_terminated(signum: int, _frame: Any) -> None:
     # A client may repeat the signal while the server is being stopped.
-    for sig in _termination_signals():
+    for sig in (*_termination_signals(), signal.SIGINT):
         signal.signal(sig, signal.SIG_IGN)
     raise _ProxyTerminated(signum)
 

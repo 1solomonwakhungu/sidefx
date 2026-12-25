@@ -57,7 +57,7 @@ _EXTRA_COMPOUND_MUTATE_VERBS = frozenset(
         "submit",
     }
 )
-_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _PATH_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\])")
 _BRANCH_ARG_RE = re.compile(
     r"(?:branch(?:es|_?name)?|(?:^|[^a-z])(?:base|refs?|refspecs?))(?:\[\d+\])?$", re.IGNORECASE
