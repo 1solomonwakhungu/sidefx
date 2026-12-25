@@ -54,6 +54,7 @@ __all__ = [
     "ReconcileState",
     "Reconciler",
     "body_has_marker",
+    "default_min_retry_age",
     "default_reconcilers",
     "extract_markers",
     "format_marker_comment",
@@ -73,6 +74,19 @@ __all__ = [
 # How long after an unknown outcome "not found" still says nothing: a slow server may be about
 # to commit the write. Shared by `sidefx wrap` retries and `sidefx reconcile`.
 DEFAULT_MIN_RETRY_AGE_SECONDS = 5.0
+# GitHub ends an API request after 10 seconds, so a write that is absent after 30 will not come:
+# https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
+GITHUB_MIN_RETRY_AGE_SECONDS = 30.0
+
+
+def default_min_retry_age(record: ActionRecord) -> float:
+    """Seconds after an unknown outcome during which "not found" is not proof of absence.
+
+    Repeating a `git push` sends the same commit again, so the short wait is enough there.
+    """
+    if GitHubReconciler(api_base_url=DEFAULT_GITHUB_API_URL).can_reconcile(record):
+        return GITHUB_MIN_RETRY_AGE_SECONDS
+    return DEFAULT_MIN_RETRY_AGE_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,7 +510,7 @@ def handle_reconcile_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
                     dry_run=sub_args.dry_run,
                     mark_not_found_failed=True,
                     mark_pending_not_found_failed=allow_pending_fail,
-                    min_unknown_age_seconds=DEFAULT_MIN_RETRY_AGE_SECONDS,
+                    min_unknown_age_seconds=default_min_retry_age(rec),
                 )
             )
 

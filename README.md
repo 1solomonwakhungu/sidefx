@@ -248,7 +248,7 @@ sidefx wrap \
 ```
 
 - Automatically derives a deterministic session-scoped action ID and injects a compact marker `<!-- sidefx:id=<marker> -->` into the outgoing body.
-- For 5 seconds after a lost reply, a retry that finds nothing exits `75`; run it again after that. If the service can take longer to finish the first write, a retry can still write twice. Use a longer `--timeout`, or pass a higher `--min-retry-age` on the retry. `sidefx reconcile` always uses 5 seconds, so for a slow service wait before you run it.
+- For 30 seconds after a lost reply, a retry that finds nothing exits `75`; run it again after that. GitHub ends API requests [after 10 seconds](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts), so a write that is still missing then will not appear later. `sidefx reconcile` waits just as long. For `git push` the wait is 5 seconds, because a repeated push sends the same commit. If your own GitHub Enterprise server is slower, pass a higher `--min-retry-age` on the retry, and wait that long before you run `sidefx reconcile`.
 - If `gh` times out or crashes after the HTTP POST already landed, retrying the same command reconciles via the GitHub REST API (checking both `open` and `closed` items) and returns the URL of the issue that was created instead of posting it again. A changed title or body in the command is a new write. If someone removes the marker from the created issue before the retry, sidefx cannot find it and posts again.
 
 ### Git push (`git push`)
@@ -276,7 +276,7 @@ sidefx wrap \
 
 - Keep `-f`. Without it, `curl` also exits 0 on an HTTP 500, so sidefx cannot confirm any write, even a successful one, and records it as `unknown`. An HTTP error with `-f` is recorded as `unknown` too: check it, then use `sidefx resolve`. Send one URL per command, or add `--fail-early`. `-f` does not catch a redirect to a login page.
 - The content of a file sent with `-d @file` is part of the write: a changed file under the same ID is a payload mismatch (exit `2`).
-- A script that exits non-zero for a reason sidefx does not recognize is recorded as `failed`, and the same ID runs again. Only wrap scripts that are safe to rerun after a clear failure.
+- For a script that exits non-zero, sidefx reads the error text for signs of a lost reply (a timeout, a dropped connection, an HTTP 5xx). Without one, the run is recorded as `failed`, and the same ID runs again. Only wrap scripts that are safe to rerun after a clear failure.
 
 - If `curl` targets a GitHub REST issues/PRs/comments POST endpoint, `sidefx wrap` also injects the reconciliation marker into the JSON `body` field and verifies `html_url` before marking `confirmed`.
 
