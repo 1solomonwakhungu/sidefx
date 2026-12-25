@@ -22,7 +22,11 @@ from sidefx.config import (
     load_config,
 )
 from sidefx.journal import ActionStatus, Journal, JournalError, resolve_db_path
-from sidefx.receipt import DEFAULT_CLAUDE_SETTINGS_PATH, DEFAULT_STOP_HOOK_COMMAND
+from sidefx.receipt import (
+    DEFAULT_CLAUDE_SETTINGS_PATH,
+    DEFAULT_STOP_HOOK_COMMAND,
+    find_installed_sidefx,
+)
 from sidefx.session import read_current_session, resolve_session_id, session_file_path
 
 
@@ -65,7 +69,18 @@ def _check_python() -> DoctorCheck:
 
 
 def _check_path() -> DoctorCheck:
-    found = shutil.which("sidefx")
+    found = find_installed_sidefx()
+    if found is None and shutil.which("sidefx"):
+        return DoctorCheck(
+            name="path",
+            status="warn",
+            summary=(
+                "`sidefx` only runs from a temporary uvx/pipx environment, so hooks and MCP "
+                "configs that call `sidefx` will not find it (install with "
+                "`uv tool install sidefx`, or write `uvx sidefx` there)"
+            ),
+            details={"executable": None},
+        )
     if found:
         return DoctorCheck(
             name="path",
@@ -180,9 +195,22 @@ def _check_journal(
     active_session, session_source = resolve_session_id(
         config=config, db_path=db_path, create=False
     )
-    gitignore_exists = (journal_dir / ".gitignore").is_file()
+    try:
+        gitignore_exists = (journal_dir / ".gitignore").is_file()
+    except OSError:
+        gitignore_exists = False
 
-    if db_path.exists():
+    try:
+        journal_exists = db_path.exists()
+    except OSError as exc:
+        return DoctorCheck(
+            name="journal",
+            status="fail",
+            summary=f"Cannot read the journal folder {journal_dir}: {exc.strerror or exc}",
+            details={"db_path": str(db_path), "error": str(exc)},
+        )
+
+    if journal_exists:
         try:
             with Journal.open_readonly(db_path) as journal:
                 counts = journal.count_by_status()
@@ -341,6 +369,17 @@ def _check_claude_code_hook(
                 status="fail",
                 summary=f"Expected JSON object in {cand}",
                 details={"checked": checked_paths, "path": str(cand)},
+            )
+
+        plugins = parsed.get("enabledPlugins")
+        if isinstance(plugins, dict) and any(
+            on is True and str(name).split("@")[0] == "sidefx" for name, on in plugins.items()
+        ):
+            return DoctorCheck(
+                name="claude_code_hook",
+                status="ok",
+                summary=f"Claude Code Stop hook comes from the sidefx plugin enabled in {cand}",
+                details={"checked": checked_paths, "path": str(cand), "plugin": True},
             )
 
         commands = _extract_stop_commands(parsed)

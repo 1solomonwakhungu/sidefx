@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -142,8 +143,26 @@ def load_receipt_data(
     )
 
 
-def render_receipt_markdown(data: ReceiptData) -> str:
+def running_from_tool_cache(executable: str) -> bool:
+    """Tell a permanent install from the throwaway environment of ``uvx`` or ``pipx run``."""
+    return (
+        re.search(r"/(archive|builds|environments)-v\d+/|/\.?cache/pipx/", executable) is not None
+    )
+
+
+def find_installed_sidefx() -> str | None:
+    """Return the ``sidefx`` on PATH that a later shell or hook will also find."""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("sidefx", path=folder) if folder else None
+        if found and not running_from_tool_cache(Path(found).as_posix()):
+            return found
+    return None
+
+
+def render_receipt_markdown(data: ReceiptData, *, max_rows: int | None = None) -> str:
     """Render a compact, human-scannable Markdown receipt strictly from journal rows.
+
+    ``max_rows`` keeps only the newest rows of each section and says how many were left out.
 
     All untrusted journal fields (action_id, target, result_ref, error, summary) are
     sanitized and wrapped in inline code spans so external strings cannot inject
@@ -199,7 +218,13 @@ def render_receipt_markdown(data: ReceiptData) -> str:
             continue
         lines.append("")
         lines.append(f"### {heading} ({len(records)})")
-        for rec in records:
+        hidden = max(0, len(records) - max_rows) if max_rows is not None else 0
+        if hidden:
+            scope = f"--session-id {shlex.quote(data.session_id)}" if data.session_id else "--all"
+            lines.append(
+                f"- ... {hidden} older not shown; run {_md_code(f'sidefx report {scope}')}"
+            )
+        for rec in records[hidden:]:
             parts = [
                 _md_code(rec.action_id),
                 _md_code(rec.surface.value),
@@ -438,11 +463,17 @@ def claude_code_stop_hook_snippet(
     }
 
 
+def _same_hook(existing: Any, command: str) -> bool:
+    return isinstance(existing, str) and (
+        existing.removeprefix("uvx ") == command.removeprefix("uvx ")
+    )
+
+
 def _stop_hook_already_present(stop_entries: list[Any], command: str) -> bool:
     for entry in stop_entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("type") == "command" and entry.get("command") == command:
+        if entry.get("type") == "command" and _same_hook(entry.get("command"), command):
             return True
         nested = entry.get("hooks")
         if isinstance(nested, list):
@@ -450,7 +481,7 @@ def _stop_hook_already_present(stop_entries: list[Any], command: str) -> bool:
                 if (
                     isinstance(hook, dict)
                     and hook.get("type") == "command"
-                    and hook.get("command") == command
+                    and _same_hook(hook.get("command"), command)
                 ):
                     return True
     return False
@@ -566,6 +597,8 @@ def handle_init_claude_code_cli(args: argparse.Namespace, config: SidefxConfig) 
         return 2
 
     cmd_parts = ["sidefx", "hook", "claude-code"]
+    if running_from_tool_cache(Path(sys.executable).as_posix()) and not find_installed_sidefx():
+        cmd_parts.insert(0, "uvx")  # `sidefx` alone would not be found when the hook runs.
     db_raw = getattr(args, "db_path", None)
     if db_raw:
         abs_db = str(Path(str(db_raw)).expanduser().resolve())

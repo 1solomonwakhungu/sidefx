@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import io
+import itertools
 import json
+import os
 import sqlite3
 import sys
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, suppress
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -23,6 +27,8 @@ from sidefx.session import (
 )
 
 _MAX_HOOK_STDIN_BYTES = 1024 * 1024  # 1 MiB safety cap on hook stdin payload
+_MAX_RECEIPT_ROWS = 20  # per section; the message is shown after every turn
+_MAX_TRANSCRIPT_LINES = 50
 _WRITER_AUTHORITATIVE_SOURCES = frozenset(
     {
         "cli",
@@ -31,6 +37,7 @@ _WRITER_AUTHORITATIVE_SOURCES = frozenset(
         f"env:{ENV_CLAUDE_CODE_SESSION_ID}",
     }
 )
+_USER_CHOSEN_SOURCES = frozenset({"cli", f"env:{ENV_SESSION_ID}", "config"})
 
 
 def _parse_hook_stdin(stream: TextIO | None) -> tuple[dict[str, Any] | None, bool]:
@@ -66,6 +73,49 @@ def _parse_hook_stdin(stream: TextIO | None) -> tuple[dict[str, Any] | None, boo
     return parsed, True
 
 
+def _claude_session_started_at(payload: dict[str, Any]) -> str | None:
+    """Return the first timestamp in Claude's transcript, in the journal's UTC format."""
+    raw = payload.get("transcript_path")
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return None
+    try:
+        with Path(raw.strip()).expanduser().open(encoding="utf-8", errors="replace") as handle:
+            for line in itertools.islice(handle, _MAX_TRANSCRIPT_LINES):
+                entry = json.loads(line)
+                stamp = entry.get("timestamp") if isinstance(entry, dict) else None
+                if isinstance(stamp, str):
+                    parsed = datetime.fromisoformat(stamp)
+                    return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except (OSError, ValueError, RecursionError):
+        return None
+    return None
+
+
+def _drop_older_rows(data: ReceiptData, started_at: str | None) -> ReceiptData:
+    """Drop rows that were settled before ``started_at``."""
+    if started_at is None:
+        return data
+    kept = tuple(a for a in data.actions if a.updated_at >= started_at)
+    counts = {s: sum(1 for a in kept if a.status == s) for s in ActionStatus}
+    return replace(data, actions=kept, counts=counts)
+
+
+def _count_other_session_writes(
+    db_path: Path, *, data: ReceiptData | None, started_at: str | None
+) -> int:
+    """Count settled writes since ``started_at`` that the receipt does not list."""
+    if started_at is None:
+        return 0
+    shown = {(r.actor, r.target, r.action_id) for r in data.actions} if data is not None else set()
+    with Journal.open_readonly(db_path) as journal:
+        rows = journal.list_actions(status=(ActionStatus.CONFIRMED, ActionStatus.RECONCILED))
+    return sum(
+        1
+        for r in rows
+        if r.updated_at >= started_at and (r.actor, r.target, r.action_id) not in shown
+    )
+
+
 def _load_all_unresolved(db_path: Path) -> tuple[ActionRecord, ...]:
     """Load all ``pending`` and ``unknown`` actions across every session strictly read-only."""
     if not db_path.exists():
@@ -83,6 +133,7 @@ def format_claude_code_stop_message(
     data: ReceiptData | None,
     *,
     journal_unresolved: tuple[ActionRecord, ...] = (),
+    other_session_writes: int = 0,
 ) -> str:
     """Format the ``systemMessage`` text for a Claude Code ``Stop`` hook.
 
@@ -97,7 +148,18 @@ def format_claude_code_stop_message(
     )
     all_unresolved = scoped_unresolved + other_unresolved
 
-    receipt_md = render_receipt_markdown(data) if data is not None and data.total > 0 else ""
+    receipt_md = (
+        render_receipt_markdown(data, max_rows=_MAX_RECEIPT_ROWS)
+        if data is not None and data.total > 0
+        else ""
+    )
+    if other_session_writes:
+        note = (
+            f"sidefx: {other_session_writes} more write(s) since this session started are "
+            "recorded under another session ID (for example by an MCP proxy started before "
+            "`/clear`). Run `sidefx report --all` to see them."
+        )
+        receipt_md = f"{receipt_md}\n\n{note}" if receipt_md else note
 
     if not all_unresolved:
         return receipt_md
@@ -147,9 +209,9 @@ def run_claude_code_stop_hook(
 ) -> dict[str, str] | None:
     """Evaluate the Claude Code ``Stop`` hook and return hook JSON dict or ``None`` if silent.
 
-    Always fails open cleanly: malformed stdin, closed stdin, missing DB, unreadable DB,
-    broken config, or zero recorded side effects (and zero journal-wide unresolved actions)
-    all return ``None`` (stay silent, never block Stop).
+    Never blocks Stop. Malformed stdin, a missing DB, or zero recorded side effects (and
+    zero journal-wide unresolved actions) return ``None``. A config or journal that exists
+    but cannot be read returns a message, because staying silent would look like "no writes".
     """
     stream = stdin if stdin is not None else sys.stdin
     payload, ok = _parse_hook_stdin(stream)
@@ -172,8 +234,10 @@ def run_claude_code_stop_hook(
             if config_path_override is not None
             else load_config(cwd=effective_cwd)
         )
-    except (ConfigError, OSError):
+        config_error = None
+    except (ConfigError, OSError) as exc:
         effective_config = SidefxConfig()
+        config_error = _broken_setup_message(str(exc))
 
     try:
         db_path = resolve_db_path(
@@ -181,12 +245,22 @@ def run_claude_code_stop_hook(
             config=effective_config,
             cwd=effective_cwd,
         )
-    except (ValueError, OSError):
-        return None
+    except (ValueError, OSError) as exc:
+        return _broken_setup_message(str(exc))
+
+    project_raw = os.environ.get("CLAUDE_PROJECT_DIR", "").strip()
+    if db_path_override is None and not db_path.exists() and project_raw:
+        # Claude moved into a worktree or nested repository; writers used the project's journal.
+        project_dir = Path(project_raw)
+        with suppress(ConfigError, ValueError, OSError):
+            if config_path_override is None:
+                effective_config = load_config(cwd=project_dir)
+            db_path = resolve_db_path(config=effective_config, cwd=project_dir)
 
     if not db_path.exists():
-        return None
+        return config_error
 
+    started_at = _claude_session_started_at(payload)
     payload_session = payload.get("session_id")
     payload_session_clean = (
         payload_session.strip()
@@ -207,8 +281,8 @@ def run_claude_code_stop_hook(
 
     try:
         journal_unresolved = _load_all_unresolved(db_path)
-    except (JournalError, sqlite3.Error, ValueError, OSError):
-        return None
+    except (JournalError, sqlite3.Error, ValueError, OSError) as exc:
+        return _broken_setup_message(f"journal {db_path}: {exc}")
 
     data: ReceiptData | None = None
     try:
@@ -220,6 +294,7 @@ def run_claude_code_stop_hook(
                 file_session = read_current_session(db_path)
                 if file_session is not None and file_session != writer_session:
                     file_data = load_receipt_data(db_path, session_id=file_session)
+                    file_data = _drop_older_rows(file_data, started_at)
                     if file_data.total > 0:
                         data = file_data
         elif payload_session_clean is not None:
@@ -227,22 +302,42 @@ def run_claude_code_stop_hook(
             if payload_data.total > 0:
                 data = payload_data
             elif writer_session is not None:
-                data = load_receipt_data(db_path, session_id=writer_session)
+                data = _drop_older_rows(
+                    load_receipt_data(db_path, session_id=writer_session), started_at
+                )
             else:
                 data = payload_data
         elif writer_session is not None:
             data = load_receipt_data(db_path, session_id=writer_session)
-    except (JournalError, sqlite3.Error, ValueError, OSError):
-        return None
+
+        # A session ID the user chose on purpose already says which writes to show.
+        other_session_writes = (
+            0
+            if writer_source in _USER_CHOSEN_SOURCES
+            else _count_other_session_writes(db_path, data=data, started_at=started_at)
+        )
+    except (JournalError, sqlite3.Error, ValueError, OSError) as exc:
+        return _broken_setup_message(f"journal {db_path}: {exc}")
 
     scoped_total = data.total if data is not None else 0
-    if scoped_total == 0 and not journal_unresolved:
-        return None
+    if scoped_total == 0 and not journal_unresolved and not other_session_writes:
+        return config_error
 
+    message = format_claude_code_stop_message(
+        data,
+        journal_unresolved=journal_unresolved,
+        other_session_writes=other_session_writes,
+    )
+    if config_error is not None:
+        message = f"{config_error['systemMessage']}\n\n{message}"
+    return {"systemMessage": message}
+
+
+def _broken_setup_message(detail: str) -> dict[str, str]:
     return {
-        "systemMessage": format_claude_code_stop_message(
-            data,
-            journal_unresolved=journal_unresolved,
+        "systemMessage": (
+            f"WARNING: sidefx cannot show this session's writes: {sanitize_text(detail)}. "
+            "Run `sidefx doctor`."
         )
     }
 
