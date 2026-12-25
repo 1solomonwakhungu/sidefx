@@ -74,6 +74,11 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     r"connection\s+(?:was\s+|has\s+been\s+)?(?:lost|abort)|closed\s+network\s+connection|"
     r"server\s+disconnected|remote\s+end\s+closed|other\s+side\s+closed|premature\s+close|"
     r"empty\s+reply\s+from\s+server|peer\s+closed\s+connection|"
+    r"closed\s+the\s+connection\s+unexpectedly|connection\s+unexpectedly\s+closed|"
+    r"lost\s+connection\s+to\b|(?<!found\s)unexpected\s+end\s+of\s+stream|stream\s+was\s+reset|"
+    r"taskcanceledexception|incompletemessage|returned\s+error:\s*5\d\d\b|"
+    # curl: partial transfer, timeout, empty reply, failed send or receive, HTTP/2 stream error.
+    r"curl:\s*\((?:18|28|52|55|56|92)\)(?!\s*(?:connect\s+tunnel|received\s+http\s+code))|"
     r"incompleteread|eof\s+occurred|:\s*eof\s*$|"
     r"(?:operation|request|stream|response\s+body)\b.{0,200}\baborted|"
     # A bare "canceled", "terminated" or "internal error" gives no reason at all.

@@ -602,6 +602,13 @@ def writes(tmp_path: Path) -> int:
         "echo 'npm error code ERR_SOCKET_TIMEOUT' >&2; exit 1",
         "echo 'AbortError: This operation was aborted' >&2; exit 1",
         "echo 'Error: Request aborted' >&2; exit 1",
+        "echo 'curl: (22) The requested URL returned error: 504' >&2; exit 1",
+        "echo 'curl: (18) transfer closed with outstanding read data remaining' >&2; exit 1",
+        "echo 'psql: error: server closed the connection unexpectedly' >&2; exit 1",
+        "echo 'ERROR 2013 (HY000): Lost connection to MySQL server during query' >&2; exit 1",
+        "echo 'java.io.IOException: unexpected end of stream' >&2; exit 1",
+        "echo 'smtplib.SMTPServerDisconnected: Connection unexpectedly closed' >&2; exit 1",
+        "echo 'StreamResetException: stream was reset: CANCEL' >&2; exit 1",
         "echo 'unexpected EOF' >&2; exit 1",
         "echo 'Error from server (Timeout): the request may still be processing' >&2; exit 1",
     ],
@@ -634,6 +641,14 @@ def test_script_that_lost_the_reply_is_not_repeated(tmp_path: Path, ending: str)
         "release.env: line 2: unexpected EOF while looking for matching quote",
         "error: VERSION file is missing. Operation aborted.",
         "Error: cancelled",
+        "yaml: line 4: unexpected EOF",
+        "found unexpected end of stream while scanning a quoted scalar at line 2 column 8",
+        "curl: (56) CONNECT tunnel failed, response 403",
+        "curl: (56) Received HTTP code 407 from proxy after CONNECT",
+        "Error: broken pipeline definition",
+        "curl: (22) The requested URL returned error: 404",
+        "curl: (6) Could not resolve host: api.example",
+        "curl: (7) Failed to connect to api.example port 443",
     ],
 )
 def test_script_with_an_ordinary_error_can_be_repeated(tmp_path: Path, error: str) -> None:
@@ -1135,6 +1150,41 @@ def test_printed_reconcile_asks_the_same_github_api(
     (reconcile,) = printed_commands(capfd.readouterr().err, "reconcile")
     assert main(reconcile[1:]) == 0
     assert rows(hub.db)[0].status == ActionStatus.RECONCILED
+
+
+def test_issue_that_a_slow_server_creates_late_is_not_posted_twice(
+    hub: Hub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GitHub may take 10 seconds, so 12 seconds after a lost reply "not found" is no proof."""
+    command = (str(hub.gh), "issue", "create", "-R", "o/r", "-t", "T", "--body", "B")
+    api = ("--github-api-url", hub.url)
+    hub.drop_reply.touch()
+    assert wrap(hub.db, *command, options=api) == 1
+    hub.drop_reply.unlink()
+    landed = hub.items.read_text("utf-8")
+    hub.items.write_text("", encoding="utf-8")  # the server has not finished yet
+
+    make_older(hub.db, seconds=12)
+    capsys.readouterr()
+    assert main(["reconcile", "--db", str(hub.db), "--all", *api]) == 1
+    assert "try again in" in capsys.readouterr().out
+    assert wrap(hub.db, *command, options=api) == EXIT_OUTCOME_UNKNOWN
+
+    hub.items.write_text(landed, encoding="utf-8")
+    assert wrap(hub.db, *command, options=api) == 0
+    assert len(hub.landed()) == 1
+
+
+def test_issue_that_never_arrived_is_posted_after_the_wait(hub: Hub) -> None:
+    command = (str(hub.gh), "issue", "create", "-R", "o/r", "-t", "T", "--body", "B")
+    api = ("--github-api-url", hub.url)
+    hub.drop_reply.touch()
+    assert wrap(hub.db, *command, options=api) == 1
+    hub.drop_reply.unlink()
+    hub.items.write_text("", encoding="utf-8")
+    make_older(hub.db, seconds=31)
+    assert wrap(hub.db, *command, options=api) == 0
+    assert len(hub.landed()) == 1
 
 
 def test_reconcile_against_another_api_proves_nothing(hub: Hub, web: Web) -> None:

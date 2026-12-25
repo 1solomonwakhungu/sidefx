@@ -222,7 +222,7 @@ def outcome_unknown_cli_hint(
         )
     elif has_reconciler:
         lines.append(
-            "  1. Re-run this exact command after a few seconds, or run "
+            "  1. Re-run this exact command after 30 seconds (5 for `git push`), or run "
             f"`{reconcile}`: sidefx checks the remote read-only and never writes twice."
         )
         lines.append(

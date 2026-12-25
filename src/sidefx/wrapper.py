@@ -50,12 +50,14 @@ from sidefx.reconcilers import (
     DEFAULT_GITHUB_API_URL,
     DEFAULT_MIN_RETRY_AGE_SECONDS,
     ENV_GITHUB_API_URL,
+    GITHUB_MIN_RETRY_AGE_SECONDS,
     GitPushSpec,
     Reconciler,
     ReconcileResult,
     ReconcileState,
     _record_age_seconds,
     ambiguous_selectors,
+    default_min_retry_age,
     default_reconcilers,
     format_summary_with_meta,
     has_reconciler,
@@ -1437,6 +1439,7 @@ _NOT_A_LOST_REPLY_RE = re.compile(
     r"(?i:unexpected eof while (?:looking|parsing))"
     r"|(?i:(?<!connection )(?<!request )(?<!stream )(?<!body )(?<! was )(?<! been )\baborted\b)"
     r"|(?i:^(?:error:\s*)?cancell?ed\.?\s*$)"
+    r"|(?i:\byaml: line \d+: .*\bunexpected eof\b)|(?i:\bbroken pipeline)|\bEPIPE_\w+"
     r"|(?i:(?<![a-z])[a-z_-]*time[\s-]?out)",
     re.MULTILINE,
 )
@@ -1716,7 +1719,7 @@ def wrap_command(
     target: str | None = None,
     tool_name: str | None = None,
     timeout_seconds: float = 30.0,
-    min_retry_age_seconds: float = DEFAULT_MIN_RETRY_AGE_SECONDS,
+    min_retry_age_seconds: float | None = None,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     reconcilers: Sequence[Reconciler] | None = None,
@@ -1752,7 +1755,7 @@ def wrap_command(
         raise ValueError(
             f"timeout_seconds must be a finite number > 0 and <= {int(MAX_TIMEOUT_SECONDS)}"
         )
-    if (
+    if min_retry_age_seconds is not None and (
         isinstance(min_retry_age_seconds, bool)
         or not isinstance(min_retry_age_seconds, (int, float))
         or not math.isfinite(min_retry_age_seconds)
@@ -2056,6 +2059,8 @@ def wrap_command(
         # 1. Never transition NOT_FOUND -> failed when `status == PENDING` (live worker!).
         # 2. For `status == UNKNOWN`, require the row to be at least `min_retry_age_seconds`
         #    old so an in-flight slow remote request has time to settle before re-dispatch.
+        if min_retry_age_seconds is None:
+            min_retry_age_seconds = default_min_retry_age(record)
         age_seconds = _record_age_seconds(record)
         cooldown_active = (
             record.status == ActionStatus.UNKNOWN
@@ -2151,7 +2156,7 @@ def wrap_command(
                 extra = (
                     f" (recently marked unknown {age_desc} ago; wait for "
                     f"{min_retry_age_seconds:g}s cooldown before retrying so in-flight "
-                    "remote writes can settle, or pass --min-retry-age 0)"
+                    "remote writes can settle)"
                 )
             else:
                 extra = f" ({outcome.result.details})" if outcome.result.details else ""
@@ -2644,10 +2649,11 @@ def _build_wrap_parser() -> argparse.ArgumentParser:
         "--min-retry-age",
         dest="min_retry_age_seconds",
         type=_non_negative_float,
-        default=DEFAULT_MIN_RETRY_AGE_SECONDS,
+        default=None,
         help=(
             "Minimum age in seconds since an unknown outcome before NOT_FOUND may trigger "
-            f"automatic retry (default: {DEFAULT_MIN_RETRY_AGE_SECONDS:g})."
+            f"automatic retry (default: {GITHUB_MIN_RETRY_AGE_SECONDS:g} for GitHub, "
+            f"{DEFAULT_MIN_RETRY_AGE_SECONDS:g} for git push)."
         ),
     )
     parser.add_argument(
