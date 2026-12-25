@@ -614,6 +614,70 @@ def test_mcp_proxy_ambiguous_error_text_recognizes_http_5xx_variants() -> None:
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
 
+def test_bare_python_sdk_tool_crash_is_ambiguous() -> None:
+    for msg in (
+        "Error executing tool create_refund",
+        "Error executing tool create_refund\n",
+        "Error executing tool create_refund: ",
+        "Error executing tool create_refund:",
+        "Error executing tool outer: Error executing tool inner:",
+        "Error executing tool outer: Error executing tool inner",
+    ):
+        assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"
+
+    for msg in (
+        "Error executing tool create_refund: amount must be positive",
+        "Error executing tool outer: Error executing tool inner: card declined",
+        "Validation failed. Error executing tool create_refund",
+    ):
+        assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
+
+
+def test_mcp_proxy_does_not_resend_after_bare_sdk_tool_crash(tmp_path: Path) -> None:
+    writes = tmp_path / "writes.txt"
+    server_script = tmp_path / "crashing_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') != 'tools/call': continue\n"
+        f"    with open({str(writes)!r}, 'a') as f: f.write('refund\\n')\n"
+        "    txt = 'Error executing tool create_refund'\n"
+        "    result = {'isError': True, 'content': [{'type': 'text', 'text': txt}]}\n"
+        "    resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': result}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / ".sidefx" / "journal.db"
+    for request_id in ("first", "retry"):
+        request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {"name": "create_refund", "arguments": {"order_id": "order_1"}},
+        }
+        client_out = io.BytesIO()
+        with Journal(db_path) as journal:
+            proxy = MCPProxy(
+                [sys.executable, str(server_script)],
+                journal=journal,
+                target="mcp:shop",
+                session_id="same-session",
+                deterministic_ids=True,
+                client_in=io.BytesIO((json.dumps(request) + "\n").encode("utf-8")),
+                client_out=client_out,
+                err_stream=io.BytesIO(),
+            )
+            assert proxy.run() == 0
+        response = json.loads(client_out.getvalue().decode("utf-8").splitlines()[-1])
+        assert response["id"] == request_id
+        assert response["error"]["code"] == ERR_OUTCOME_UNKNOWN
+
+    assert writes.read_text(encoding="utf-8").splitlines() == ["refund"]
+
+
 def test_redact_secrets_linear_time_on_long_lines() -> None:
     import time
 
