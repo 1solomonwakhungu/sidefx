@@ -8,7 +8,7 @@ export const SITE_META = {
   semver: "0.1.3",
   license: "MIT",
   updatedYear: "2026",
-  dateModified: "2026-12-12",
+  dateModified: "2026-12-25",
   siteUrl: "https://sidefx.harlo.dev",
   repoUrl: "https://github.com/1solomonwakhungu/sidefx",
   pypiUrl: "https://pypi.org/project/sidefx/",
