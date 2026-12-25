@@ -32,9 +32,28 @@ _NAMESPACE_SEPARATORS = ("__", ".", ":", "/")
 _COMPOUND_CONNECTORS = ("and_", "or_", "then_")
 _COMPOUND_DIRECT_MUTATE_VERBS = ("write", "replace", "modify")
 _EXTRA_COMPOUND_MUTATE_VERBS = frozenset(
-    {"replace", "modify", "edit", "upsert", "insert", "drop", "destroy", "publish"}
+    {
+        "replace",
+        "modify",
+        "edit",
+        "upsert",
+        "insert",
+        "drop",
+        "destroy",
+        "publish",
+        "add",
+        "archive",
+        "book",
+        "cancel",
+        "move",
+        "rename",
+        "set",
+        "submit",
+    }
 )
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _PATH_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\])")
+_BRANCH_ARG_RE = re.compile(r"(?:branch|ref|refs|refspec)(?:\[\d+\])?$", re.IGNORECASE)
 _LEADING_SLASHES_RE = re.compile(r"^/+")
 
 
@@ -169,6 +188,18 @@ def _classify_by_prefixes(
     return None
 
 
+def _snake_case(name: str) -> str:
+    """Spell ``listTickets`` and ``list-tickets`` like the prefix lists do."""
+    return _CAMEL_BOUNDARY_RE.sub("_", name).replace("-", "_").lower()
+
+
+def _classify_name(name: str, tools_cfg: ToolClassificationConfig) -> ToolKind | None:
+    kinds = {_classify_by_prefixes(form, tools_cfg) for form in (name.lower(), _snake_case(name))}
+    if ToolKind.MUTATE in kinds:
+        return ToolKind.MUTATE
+    return ToolKind.READ if ToolKind.READ in kinds else None
+
+
 def classify_tool(
     tool_name: str,
     config: SidefxConfig | ToolClassificationConfig | None = None,
@@ -192,6 +223,24 @@ def classify_tool(
     ):
         return ToolKind.DENY
 
+    known = classify_known_tool(tool_name, config)
+    if known is not None:
+        return known
+
+    # 4. Unknown tool policy fallback.
+    policy = _extract_tools_config(config).unknown_tool_policy
+    if policy == UnknownToolPolicy.READ:
+        return ToolKind.READ
+    if policy == UnknownToolPolicy.DENY:
+        return ToolKind.DENY
+    return ToolKind.MUTATE
+
+
+def classify_known_tool(
+    tool_name: str,
+    config: SidefxConfig | ToolClassificationConfig | None = None,
+) -> ToolKind | None:
+    """Classify by the configured lists and prefixes; ``None`` when neither names the tool."""
     tools_cfg = _extract_tools_config(config)
 
     # 1. Explicit exact names (mutate takes precedence over read on conflict).
@@ -212,26 +261,23 @@ def classify_tool(
 
     # 3. Prefix rules on both full name and namespace suffix (e.g. `search_api.delete_index`);
     #    mutate wins across both so a read-prefixed namespace cannot mask a mutating action.
-    lower_name = tool_name.lower()
-    full_kind = _classify_by_prefixes(lower_name, tools_cfg)
+    full_kind = _classify_name(tool_name, tools_cfg)
     suffix = _unqualified_tool_suffix(tool_name)
-    suffix_kind = _classify_by_prefixes(suffix.lower(), tools_cfg) if suffix is not None else None
+    suffix_kind = _classify_name(suffix, tools_cfg) if suffix is not None else None
     if full_kind == ToolKind.MUTATE or suffix_kind == ToolKind.MUTATE:
         return ToolKind.MUTATE
     if full_kind == ToolKind.READ or suffix_kind == ToolKind.READ:
         return ToolKind.READ
-
-    # 4. Unknown tool policy fallback.
-    if tools_cfg.unknown_tool_policy == UnknownToolPolicy.READ:
-        return ToolKind.READ
-    if tools_cfg.unknown_tool_policy == UnknownToolPolicy.DENY:
-        return ToolKind.DENY
-    return ToolKind.MUTATE
+    return None
 
 
 def _tool_matches_rule(tool_name: str, rule_tool: str) -> bool:
     if rule_tool == "*":
         return True
+    # Claude Code shows `refund` of server `billing` as `mcp__billing__refund`; the server
+    # itself only ever receives `refund`.
+    if rule_tool.startswith("mcp__") and not tool_name.startswith("mcp__"):
+        rule_tool = rule_tool.split("__", 2)[-1]
     if _has_glob(rule_tool):
         return fnmatch.fnmatchcase(tool_name, rule_tool)
     return tool_name == rule_tool
@@ -586,6 +632,14 @@ def _format_violation_message(base: str, rule_reason: str | None) -> str:
     return base
 
 
+def _branch_spellings(arg_path: str, value: str) -> list[str]:
+    """Return the branch names that git would read from a branch or refspec argument."""
+    if _BRANCH_ARG_RE.search(arg_path) is None:
+        return []
+    names = value.lstrip("+").split(":")
+    return [re.sub(r"^(?:refs/)?heads/", "", name.strip()) for name in names]
+
+
 def _evaluate_rule_value(
     *,
     tool_name: str,
@@ -685,6 +739,7 @@ def _evaluate_rule_value(
                     deny_candidates.append(norm_posix)
                     if collapsed_posix != norm_posix:
                         deny_candidates.append(collapsed_posix)
+                deny_candidates.extend(_branch_spellings(resolved_path, stripped))
                 if any(
                     _string_matches_pattern(cand, pat, case_insensitive=True)
                     for pat in rule.deny

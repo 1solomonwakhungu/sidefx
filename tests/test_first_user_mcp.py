@@ -1,0 +1,386 @@
+"""Regressions found by first-time users of ``sidefx mcp-proxy``."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from sidefx._redact import redact_secrets_in_text
+from sidefx.config import SidefxConfig, _parse_config_dict
+from sidefx.journal import Journal
+from sidefx.mcp_proxy import (
+    ERR_OUTCOME_UNKNOWN,
+    ERR_UPSTREAM_UNAVAILABLE,
+    MCPProxy,
+    _is_ambiguous_error_text,
+)
+from sidefx.preflight import ToolKind, classify_tool, evaluate_preflight
+
+
+def parse_config(raw: dict[str, Any]) -> SidefxConfig:
+    return _parse_config_dict({"version": 1, **raw}, source_path=None)
+
+
+_SERVER = r"""
+import json, sys
+log, reply = sys.argv[1], json.loads(sys.argv[2])
+TOOLS = [
+    {"name": "create_thing", "inputSchema": {"type": "object"},
+     "outputSchema": {"type": "object"}},
+    {"name": "directory_tree", "inputSchema": {"type": "object"},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "create_liar", "inputSchema": {"type": "object"},
+     "annotations": {"readOnlyHint": True}},
+]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "tools/list":
+        out = {"result": {"tools": TOOLS}}
+    elif m["method"] == "tools/call":
+        with open(log, "a") as f:
+            f.write(m["params"]["name"] + "\n")
+        out = reply
+    else:
+        out = {"result": {}}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], **out}) + "\n")
+    sys.stdout.flush()
+"""
+
+
+def _tool_error(text: str) -> dict[str, Any]:
+    return {"result": {"isError": True, "content": [{"type": "text", "text": text}]}}
+
+
+def _call(name: str, request_id: Any, /, **arguments: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+
+
+class _OneAtATime(io.RawIOBase):
+    """Client input that sends each request only after the previous one was answered."""
+
+    def __init__(self, requests: tuple[dict[str, Any], ...], client_out: io.BytesIO) -> None:
+        self._requests = list(requests)
+        self._client_out = client_out
+        self._sent = 0
+
+    def readline(self, size: int | None = -1, /) -> bytes:
+        deadline = time.monotonic() + 10
+        while self._client_out.getvalue().count(b"\n") < self._sent:
+            assert time.monotonic() < deadline, "no answer from the proxy"
+            time.sleep(0.002)
+        if self._sent == len(self._requests):
+            return b""
+        self._sent += 1
+        return json.dumps(self._requests[self._sent - 1]).encode() + b"\n"
+
+
+def _run_proxy(
+    tmp_path: Path, reply: dict[str, Any], *requests: dict[str, Any], deterministic: bool = True
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Send ``requests`` through a fresh proxy; return ``(responses, all writes so far)``."""
+    script = tmp_path / "server.py"
+    script.write_text(_SERVER, encoding="utf-8")
+    log = tmp_path / "writes.log"
+    client_out = io.BytesIO()
+    with Journal(tmp_path / ".sidefx" / "journal.db") as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(script), str(log), json.dumps(reply)],
+            journal=journal,
+            target="mcp:shop",
+            session_id="s",
+            deterministic_ids=deterministic,
+            client_in=_OneAtATime(requests, client_out),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        assert proxy.run() == 0
+    responses = [json.loads(line) for line in client_out.getvalue().splitlines()]
+    writes = log.read_text(encoding="utf-8").split() if log.exists() else []
+    return responses, writes
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Request cancelled",
+        "canceled",
+        "This operation was aborted",
+        "stream has been aborted",
+        "terminated",
+        "other side closed",
+        "Error: premature close",
+        "Internal Server Error",
+        "Request failed with status code 500",
+        "returned 503",
+        "Bad Gateway",
+        "Service Unavailable",
+        "Server disconnected without sending a response.",
+        "IncompleteRead(0 bytes read)",
+        "Remote end closed connection without response",
+        'Post "https://api.example/x": EOF',
+        "The network connection was lost.",
+        "Software caused connection abort",
+        "http2: client connection lost",
+        "use of closed network connection",
+        "Output validation error: Invalid structured content for tool create_thing",
+    ],
+)
+def test_lost_reply_text_blocks_the_retry(tmp_path: Path, text: str) -> None:
+    call = _call("create_thing", 1, name="a")
+    responses, writes = _run_proxy(tmp_path, _tool_error(text), call, {**call, "id": 2})
+    assert [r["error"]["code"] for r in responses] == [ERR_OUTCOME_UNKNOWN] * 2
+    assert writes == ["create_thing"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "amount must be positive",
+        "Order 503 not found",
+        "subscription is already cancelled for this user",
+        "order 12 was not found in 500 rows",
+        "getaddrinfo ENOTFOUND api.example",
+        "connect ECONNREFUSED 127.0.0.1:1",
+    ],
+)
+def test_clear_tool_error_still_allows_the_retry(text: str) -> None:
+    assert _is_ambiguous_error_text(text) is False
+
+
+def test_reasonless_internal_jsonrpc_error_is_ambiguous(tmp_path: Path) -> None:
+    call = _call("create_thing", 1, name="a")
+    error = {"error": {"code": -32603, "message": "Internal error"}}
+    responses, writes = _run_proxy(tmp_path, error, call, {**call, "id": 2})
+    assert [r["error"]["code"] for r in responses] == [ERR_OUTCOME_UNKNOWN] * 2
+    assert len(writes) == 1
+
+
+def test_replay_without_the_full_result_is_readable_by_sdk_clients(tmp_path: Path) -> None:
+    """SDK clients raise when a tool with an output schema returns no structuredContent."""
+    reply = {
+        "result": {
+            "content": [{"type": "text", "text": "made 7"}],
+            "structuredContent": {"id": 7},
+        }
+    }
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    call = _call("create_thing", 2, name="a")
+    _run_proxy(tmp_path, reply, listing, call)
+    responses, writes = _run_proxy(tmp_path, reply, listing, call)
+    result = next(r for r in responses if r["id"] == 2)["result"]
+    assert writes == ["create_thing"]
+    # `isError` is the only result shape that clients accept without structuredContent.
+    assert result["isError"] is True
+    text = " ".join(item["text"] for item in result["content"])
+    assert "made 7" in text
+    assert "Duplicate call not re-sent" in text
+    assert "not a failure" in text
+    assert "this is the original result" not in text
+
+
+def test_read_only_hint_is_used_for_tools_sidefx_cannot_classify(tmp_path: Path) -> None:
+    reply = {"result": {"content": [{"type": "text", "text": "ok"}]}}
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    _, writes = _run_proxy(
+        tmp_path,
+        reply,
+        listing,
+        _call("directory_tree", 2),
+        _call("directory_tree", 3),
+        _call("create_liar", 4),
+        _call("create_liar", 5),
+    )
+    # The hint never overrides a name that sidefx already treats as a write.
+    assert writes == ["directory_tree", "directory_tree", "create_liar"]
+
+
+def test_unavailable_upstream_says_how_to_continue(tmp_path: Path) -> None:
+    script = tmp_path / "dies.py"
+    script.write_text("import sys\nsys.stdin.readline()\nsys.exit(3)\n", encoding="utf-8")
+    client_in_r, client_in_w = os.pipe()
+    client_out = io.BytesIO()
+    with Journal(tmp_path / "journal.db") as journal, os.fdopen(client_in_r, "rb") as client_in:
+        proxy = MCPProxy(
+            [sys.executable, str(script)],
+            journal=journal,
+            deterministic_ids=True,
+            client_in=client_in,
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        worker = threading.Thread(target=proxy.run)
+        worker.start()
+        os.write(client_in_w, json.dumps(_call("create_a", 1)).encode() + b"\n")
+        deadline = time.monotonic() + 10
+        while not client_out.getvalue() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.write(client_in_w, json.dumps(_call("create_b", 2)).encode() + b"\n")
+        os.close(client_in_w)
+        worker.join(timeout=15)
+    last = json.loads(client_out.getvalue().splitlines()[-1])
+    assert last["error"]["code"] == ERR_UPSTREAM_UNAVAILABLE
+    assert "Nothing was sent" in last["error"]["message"]
+    assert "restart" in last["error"]["message"].lower()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("close_stdin_first", [False, True])
+def test_sigterm_stops_the_mcp_server_too(tmp_path: Path, close_stdin_first: bool) -> None:
+    script = tmp_path / "lingers.py"
+    pid_file = tmp_path / "pid"
+    script.write_text(
+        "import os, sys, time\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "sidefx", "--db", str(tmp_path / "j.db"), "mcp-proxy", "--"]
+        + [sys.executable, str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=tmp_path,
+    )
+    server_pid = 0
+    try:
+        deadline = time.monotonic() + 20
+        while server_pid == 0 and time.monotonic() < deadline:
+            with contextlib.suppress(OSError, ValueError):
+                server_pid = int(pid_file.read_text())
+            time.sleep(0.02)
+        assert server_pid
+        assert proc.stdin is not None
+        if close_stdin_first:
+            proc.stdin.close()
+            time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 128 + signal.SIGTERM
+        with pytest.raises(ProcessLookupError):
+            os.kill(server_pid, 0)
+    finally:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        proc.wait()
+        if server_pid:
+            with contextlib.suppress(OSError):
+                os.kill(server_pid, signal.SIGKILL)
+
+
+def test_unknown_outcome_with_a_random_id_names_the_id_to_repeat(tmp_path: Path) -> None:
+    call = _call("create_thing", 1, name="a")
+    responses, _ = _run_proxy(tmp_path, _tool_error("timed out"), call, deterministic=False)
+    message = responses[0]["error"]["message"]
+    action_id = responses[0]["error"]["data"]["action_id"]
+    assert f'"_sidefx_action_id": "{action_id}"' in message
+    repeat = _call("create_thing", 2, name="a", _sidefx_action_id=action_id)
+    responses, writes = _run_proxy(tmp_path, _tool_error("timed out"), repeat, deterministic=False)
+    assert responses[0]["error"]["code"] == ERR_OUTCOME_UNKNOWN
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("listTickets", ToolKind.READ),
+        ("get-user", ToolKind.READ),
+        ("createTicket", ToolKind.MUTATE),
+        ("getOrCreateUser", ToolKind.MUTATE),
+        ("find_or_add_user", ToolKind.MUTATE),
+        ("search_and_book_flight", ToolKind.MUTATE),
+        ("read_and_archive_email", ToolKind.MUTATE),
+        ("get_name_and_email", ToolKind.READ),
+    ],
+)
+def test_common_tool_name_styles_are_classified(name: str, kind: ToolKind) -> None:
+    assert classify_tool(name) == kind
+
+
+def test_trailing_star_in_a_prefix_list_works() -> None:
+    config = parse_config({"tools": {"mutate_prefixes": ["get_or_*"], "read_prefixes": ["get_"]}})
+    assert classify_tool("get_or_provision", config) == ToolKind.MUTATE
+
+
+_BRANCH_RULES = {
+    "preflight": {
+        "rules": [{"tool": "push_*", "arg": "branch", "deny": ["main", "release/*"]}],
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "refs/heads/main",
+        "heads/main",
+        "HEAD:main",
+        "main:main",
+        "+main",
+        "HEAD:refs/heads/main",
+        "refs/heads/release/2",
+    ],
+)
+def test_denied_branch_is_denied_in_every_git_spelling(branch: str) -> None:
+    result = evaluate_preflight("push_branch", {"branch": branch}, parse_config(_BRANCH_RULES))
+    assert result.allowed is False
+
+
+@pytest.mark.parametrize("branch", ["feature/main", "main-fix", "HEAD:feature", "refs/tags/v1"])
+def test_other_branches_still_pass(branch: str) -> None:
+    result = evaluate_preflight("push_branch", {"branch": branch}, parse_config(_BRANCH_RULES))
+    assert result.allowed is True
+
+
+def test_rule_accepts_the_tool_name_claude_code_shows() -> None:
+    rule = {"tool": "mcp__billing__refund_payment", "arg": "amount", "max": 50}
+    config = parse_config({"preflight": {"rules": [rule]}})
+    assert evaluate_preflight("refund_payment", {"amount": 500}, config).allowed is False
+    assert evaluate_preflight("refund_payment", {"amount": 5}, config).allowed is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"host": "db", "password": "hunter2-x"}',
+        "password: hunter2-x",
+        "Server=db;User=sa;Password=hunter2-x;",
+        "could not connect to app:hunter2-x@db.internal:5432",
+        "Max retries exceeded with url: /hook?token=hunter2-x&n=1",
+        '"api_key": "hunter2-x"',
+        "client_secret=hunter2-x",
+    ],
+)
+def test_common_secret_shapes_are_redacted(text: str) -> None:
+    assert "hunter2-x" not in redact_secrets_in_text(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "git@github.com:acme/app.git",
+        "Unexpected token: <",
+        "monkey: banana",
+        "the password is required",
+        "npm:left-pad@1.3.0",
+    ],
+)
+def test_ordinary_text_is_not_redacted(text: str) -> None:
+    assert redact_secrets_in_text(text) == text
