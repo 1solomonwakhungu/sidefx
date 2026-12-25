@@ -38,9 +38,30 @@ def _db_flag(db_path: str | Path | None) -> str:
     return f" --db {shlex.quote(str(db_path))}" if db_path is not None else ""
 
 
-def reconcile_command(action_id: str, *, db_path: str | Path | None = None) -> str:
+def _option(flag: str, value: str | Path | None) -> str:
+    """Render ``flag value``, or nothing when the value is unset or carries a credential."""
+    if value is None or redact_secrets_in_text(str(value)) != str(value):
+        return ""
+    return f" {flag} {shlex.quote(str(value))}"
+
+
+def reconcile_command(
+    action_id: str,
+    *,
+    db_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+    target: str | None = None,
+    actor: str | None = None,
+    github_api_url: str | None = None,
+    force_pending: bool = False,
+) -> str:
     """Shell command that reconciles one action against its external system."""
-    return f"sidefx reconcile{_db_flag(db_path)} --action-id {shlex.quote(action_id)}"
+    return (
+        f"sidefx reconcile{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
+        f"{_option('--actor', actor)}{_option('--github-api-url', github_api_url)}"
+        f"{' --force-pending' if force_pending else ''}"
+    )
 
 
 def resolve_command(
@@ -48,10 +69,18 @@ def resolve_command(
     *,
     landed: bool,
     db_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+    target: str | None = None,
+    actor: str | None = None,
+    force_pending: bool = False,
 ) -> str:
     """Shell command that records a manually verified outcome for one action."""
-    verdict = "--landed" if landed else "--not-landed"
-    return f"sidefx resolve{_db_flag(db_path)} --action-id {shlex.quote(action_id)} {verdict}"
+    return (
+        f"sidefx resolve{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
+        f"{_option('--actor', actor)}{' --force-pending' if force_pending else ''} "
+        f"{'--landed' if landed else '--not-landed'}"
+    )
 
 
 def outcome_unknown_next_steps(
@@ -119,13 +148,55 @@ def outcome_unknown_cli_hint(
     *,
     db_path: str | Path | None = None,
     has_reconciler: bool,
+    config_path: str | Path | None = None,
+    target: str | None = None,
+    actor: str | None = None,
+    github_api_url: str | None = None,
+    pending: bool = False,
+    retry_can_settle: bool = True,
 ) -> str:
-    """Multi-line stderr hint printed under an ``OUTCOME UNKNOWN`` line from ``sidefx wrap``."""
-    reconcile = reconcile_command(action_id, db_path=db_path)
-    landed = resolve_command(action_id, landed=True, db_path=db_path)
-    not_landed = resolve_command(action_id, landed=False, db_path=db_path)
+    """Multi-line stderr hint printed under an ``OUTCOME UNKNOWN`` line from ``sidefx wrap``.
+
+    ``pending`` adds ``--force-pending``, without which both commands leave such a row alone.
+    ``retry_can_settle=False`` means the reconciler can confirm the write but not rule it out.
+    """
+    reconcile = reconcile_command(
+        action_id,
+        db_path=db_path,
+        config_path=config_path,
+        target=target,
+        actor=actor,
+        github_api_url=github_api_url,
+        force_pending=pending,
+    )
+    landed, not_landed = (
+        resolve_command(
+            action_id,
+            landed=verdict,
+            db_path=db_path,
+            config_path=config_path,
+            target=target,
+            actor=actor,
+            force_pending=pending,
+        )
+        for verdict in (True, False)
+    )
     lines = ["sidefx: the write may have landed, so do not re-run it blindly. Next steps:"]
-    if has_reconciler:
+    if pending:
+        lines.append(
+            "  0. This action is still marked pending. If its command is still running, wait. Use "
+            "the --force-pending commands below only once no process is running it."
+        )
+    if has_reconciler and (pending or not retry_can_settle):
+        lines.append(
+            f"  1. Run `{reconcile}`: sidefx checks the remote read-only and records the write "
+            "if it finds it."
+        )
+        lines.append(
+            f"  2. If that stays unknown, verify by hand and record it: `{landed}` "
+            f"(add --ref <url-or-id>) or `{not_landed}`, which lets the command run again."
+        )
+    elif has_reconciler:
         lines.append(
             "  1. Re-run this exact command after a few seconds, or run "
             f"`{reconcile}`: sidefx checks the remote read-only and never writes twice."

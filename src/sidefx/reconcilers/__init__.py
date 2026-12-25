@@ -70,6 +70,11 @@ __all__ = [
 ]
 
 
+# How long after an unknown outcome "not found" still says nothing: a slow server may be about
+# to commit the write. Shared by `sidefx wrap` retries and `sidefx reconcile`.
+DEFAULT_MIN_RETRY_AGE_SECONDS = 5.0
+
+
 @dataclass(frozen=True, slots=True)
 class ReconcileOutcome:
     """Full result of attempting to reconcile a single journaled action."""
@@ -127,6 +132,17 @@ def has_reconciler(record: ActionRecord, reconcilers: Sequence[Reconciler] | Non
     return False
 
 
+def ambiguous_selectors(journal: Journal, record: ActionRecord) -> dict[str, str]:
+    """Return the target/actor a printed command needs when the action ID alone is ambiguous."""
+    rows = journal.list_actions(action_id=record.action_id)
+    selectors: dict[str, str] = {}
+    if len({row.target for row in rows}) > 1:
+        selectors["target"] = record.target
+    if len({row.actor for row in rows}) > 1:
+        selectors["actor"] = record.actor
+    return selectors
+
+
 def _record_age_seconds(record: ActionRecord, *, now: datetime | None = None) -> float | None:
     """Return elapsed seconds since ``record.updated_at`` (or ``created_at``), or None."""
     raw = record.updated_at or record.created_at
@@ -151,6 +167,7 @@ def reconcile_action(
     dry_run: bool = False,
     mark_not_found_failed: bool = True,
     mark_pending_not_found_failed: bool = False,
+    min_unknown_age_seconds: float = 0.0,
 ) -> ReconcileOutcome:
     """Reconcile one ``pending`` or ``unknown`` action against external systems.
 
@@ -162,7 +179,10 @@ def reconcile_action(
       - Never marks a ``pending`` action ``failed`` on ``NOT_FOUND`` unless the caller
         explicitly opts in via ``mark_pending_not_found_failed=True`` (because a live
         worker may still be in flight and about to commit the side effect!).
+      - Leaves an ``unknown`` action younger than ``min_unknown_age_seconds`` alone on
+        ``NOT_FOUND``. ``FOUND`` always applies.
     """
+    age_seconds = _record_age_seconds(record)
     if record.status not in (ActionStatus.PENDING, ActionStatus.UNKNOWN):
         return ReconcileOutcome(
             record=record,
@@ -247,6 +267,25 @@ def reconcile_action(
         can_mark_failed = mark_not_found_failed and (
             record.status == ActionStatus.UNKNOWN or mark_pending_not_found_failed
         )
+        if record.status == ActionStatus.UNKNOWN and (
+            min_unknown_age_seconds > 0
+            and (age_seconds is None or age_seconds < min_unknown_age_seconds)
+        ):
+            wait = math.ceil(min_unknown_age_seconds - (age_seconds or 0.0))
+            return ReconcileOutcome(
+                record=record,
+                result=ReconcileResult(
+                    state=ReconcileState.UNKNOWN,
+                    details=(
+                        "Not on the remote yet, but this action became unknown less than "
+                        f"{min_unknown_age_seconds:g}s ago and a slow server may still be "
+                        f"working on it; left unknown, try again in {wait}s"
+                    ),
+                ),
+                reconciler_name=chosen.name,
+                updated_record=None,
+                applied=False,
+            )
         if not can_mark_failed:
             safe_result = ReconcileResult(
                 state=ReconcileState.UNKNOWN,
@@ -457,8 +496,18 @@ def handle_reconcile_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
                     dry_run=sub_args.dry_run,
                     mark_not_found_failed=True,
                     mark_pending_not_found_failed=allow_pending_fail,
+                    min_unknown_age_seconds=DEFAULT_MIN_RETRY_AGE_SECONDS,
                 )
             )
+
+        unchecked = [
+            o.record
+            for o in outcomes
+            if o.reconciler_name is None
+            and not o.applied
+            and o.result.state == ReconcileState.UNKNOWN
+        ]
+        selectors = ambiguous_selectors(journal, unchecked[0]) if unchecked else {}
 
     has_unknown = any(o.result.state == ReconcileState.UNKNOWN for o in outcomes)
 
@@ -490,18 +539,26 @@ def handle_reconcile_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
             f"via {adapter}{mode}{ref_part}{detail_part}"
         )
 
-    unchecked = [
-        o.record.action_id
-        for o in outcomes
-        if o.reconciler_name is None and not o.applied and o.result.state == ReconcileState.UNKNOWN
-    ]
     if unchecked:
         example = unchecked[0]
+        landed, not_landed = (
+            resolve_command(
+                example.action_id,
+                landed=verdict,
+                db_path=db_raw,
+                config_path=sub_args.config_path or getattr(args, "config_path", None),
+                force_pending=example.status == ActionStatus.PENDING,
+                **selectors,
+            )
+            for verdict in (True, False)
+        )
         print(
             "\nNo reconciler can check "
             f"{len(unchecked)} action(s). Verify each by hand, then record the outcome, e.g.:\n"
-            f"  {resolve_command(example, landed=True, db_path=db_raw)} --ref <url-or-id>\n"
-            f"  {resolve_command(example, landed=False, db_path=db_raw)}"
+            f"  {landed} --ref <url-or-id>\n"
+            f"  {not_landed}"
         )
+        if example.status == ActionStatus.PENDING:
+            print("Use --force-pending only once no process is still running the command.")
 
     return 1 if has_unknown else 0
