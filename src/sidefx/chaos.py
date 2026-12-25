@@ -731,7 +731,7 @@ def _create_chaos_git_repo(root: Path) -> _ChaosGitRepo:
         f"{shlex.quote(str(push_log))}\n"
         "done\n"
         f"if [ -f {shlex.quote(str(slow_post_flag))} ]; then\n"
-        "  sleep 10\n"
+        "  sleep 60\n"
         "fi\n",
         encoding="utf-8",
     )
@@ -1505,28 +1505,35 @@ def _scenario_post_commit_response_loss() -> ScenarioResult:
                 )
 
         # 2b. CLI wrap -> Local bare git repo: slow post-receive hook timeout -> ls-remote reconcile
-        git_repo = _create_chaos_git_repo(root / "git_s2")
-        expected_sha = git_repo.create_branch_commit("feat-post", "post.txt", "post-commit push\n")
-        git_repo.slow_post_flag.write_text("1", encoding="utf-8")
-
+        # The fault under test is "the ref moved, then the reply was lost". On a loaded machine the
+        # timeout can fire earlier, before the hook has logged the push. That run did not inject
+        # the fault, so set it up again in a fresh repository with more time.
         with Journal(db_path) as journal:
             git_env = _git_env()
-            p1 = wrap_command(
-                ["git", "push", "origin", "feat-post"],
-                journal=journal,
-                action_id="s2-git-post",
-                session_id="chaos-s2",
-                timeout_seconds=1.0,
-                cwd=git_repo.work_dir,
-                env=git_env,
-            )
+            for run, push_timeout in enumerate((2.0, 6.0, 18.0), start=1):
+                git_repo = _create_chaos_git_repo(root / f"git_s2_{run}")
+                expected_sha = git_repo.create_branch_commit(
+                    "feat-post", "post.txt", "post-commit push\n"
+                )
+                git_repo.slow_post_flag.write_text("1", encoding="utf-8")
+                p1 = wrap_command(
+                    ["git", "push", "origin", "feat-post"],
+                    journal=journal,
+                    action_id=f"s2-git-post-{run}",
+                    session_id="chaos-s2",
+                    timeout_seconds=push_timeout,
+                    cwd=git_repo.work_dir,
+                    env=git_env,
+                )
+                if git_repo.push_events_for_ref("refs/heads/feat-post"):
+                    break
             git_repo.slow_post_flag.unlink(missing_ok=True)
             p2 = wrap_command(
                 ["git", "push", "origin", "feat-post"],
                 journal=journal,
-                action_id="s2-git-post",
+                action_id=f"s2-git-post-{run}",
                 session_id="chaos-s2",
-                timeout_seconds=5.0,
+                timeout_seconds=30.0,
                 cwd=git_repo.work_dir,
                 env=git_env,
             )
