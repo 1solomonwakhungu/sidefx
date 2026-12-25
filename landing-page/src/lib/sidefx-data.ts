@@ -93,7 +93,7 @@ export const SPEC_TABLE_ROWS: SpecTableRow[] = [
     attribute: "Measured Latency",
     specification: "~+0.02 ms MCP read passthrough · ~+8.0 ms MCP write-ahead · ~0.044 ms replay",
     details:
-      "Single-run benchmark (evals/benchmark.py, macOS arm64, Python 3.13.14, SQLite 3.53.1) with fullfsync WAL durability enabled; CLI wrap adds ~+67 ms.",
+      "Single-run benchmark (evals/benchmark.py, macOS arm64, Python 3.13.14, SQLite 3.53.1) with fullfsync WAL durability enabled; CLI wrap adds roughly 70 to 90 ms.",
   },
   {
     attribute: "Chaos Verification",
@@ -204,12 +204,12 @@ export const WHEN_NOT_TO_USE: TradeoffItem[] = [
   {
     title: "Prompt tracing, token costs, or LLM evals",
     description:
-      "sidefx intentionally makes 0 LLM calls and never records prompts, completions, or raw payloads. Pair it with LangSmith or Langfuse when you need model observability.",
+      "sidefx intentionally makes 0 LLM calls and does not record prompts or completions. It stores a hash of each call's arguments and a short summary of the reply. Pair it with LangSmith or Langfuse when you need model observability.",
   },
   {
     title: "Local-only or read-only developer commands",
     description:
-      "Do not wrap git commit, pytest, builds, or read-only lookups. sidefx adds ~+67 ms of CLI startup overhead and is built specifically for external mutations that must not fire twice.",
+      "Do not wrap git commit, pytest, builds, or read-only lookups. sidefx adds roughly 70 to 90 ms per command and is built specifically for external mutations that must not fire twice.",
   },
   {
     title: "Automatic reconciliation for arbitrary SaaS APIs",
@@ -658,7 +658,7 @@ export const ARCHITECTURE_CARDS: ArchitectureCard[] = [
     chipTone: "mint",
     title: "Privacy & Security Hardening",
     description:
-      "Built for real credentials and untrusted remote output: never persists raw tool arguments and strips secrets before writing targets, snippets, or errors.",
+      "Built for real credentials and untrusted remote output: stores hashes instead of tool arguments and strips common secret formats before writing targets, snippets, or errors.",
     highlights: [
       "Stores SHA-256 argument/argv hashes instead of raw payloads",
       "Redacts URL credentials, webhook tokens, Bearer/Basic & API keys",
@@ -700,7 +700,7 @@ export const CONTRACT_ROWS: ContractRow[] = [
     meaning:
       "The action ID was already used for a different payload. Nothing was sent.",
     action:
-      "Use a new action ID for a new write, or repeat the original payload to receive the original result.",
+      "Use a new action ID for a new write, or repeat the original payload to receive the recorded result.",
   },
   {
     error: "[sidefx] Duplicate call not re-sent",
@@ -979,6 +979,6 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "Does sidefx store raw payloads or secrets in .sidefx/journal.db?",
     answer:
-      "No. The journal stores SHA-256 hashes of tool arguments and CLI argv rather than raw payloads. Before persisting targets, MCP snippets, or stderr diagnostics, sidefx redacts inline URL credentials across RFC 3986 schemes, query strings, token-like webhook path segments, Bearer/Basic/token headers, known API key prefixes (ghp_, github_pat_, xoxb-, sk-/sk_, AKIA, whsec_), and *_TOKEN/*_SECRET/*_KEY/*_PASSWORD pairs. On POSIX systems, .sidefx/ is created with 0700 permissions, journal.db, -wal/-shm sidecars, and current-session with 0600, symlinks at journal.db are rejected, and sidefx writes a .gitignore inside .sidefx/ so git add -A never picks up the journal.",
+      "Not the arguments: the journal stores SHA-256 hashes of tool arguments and CLI argv. It does keep the first 1,000 characters of an MCP reply and the last error line, so treat it as private. Before persisting targets, MCP snippets, or stderr diagnostics, sidefx redacts inline URL credentials across RFC 3986 schemes, query strings, token-like webhook path segments, Bearer/Basic/token headers, known API key prefixes (ghp_, github_pat_, xoxb-, sk-/sk_, AKIA, whsec_), and *_TOKEN/*_SECRET/*_KEY/*_PASSWORD pairs. On POSIX systems, .sidefx/ is created with 0700 permissions, journal.db, -wal/-shm sidecars, and current-session with 0600, symlinks at journal.db are rejected, and sidefx writes a .gitignore inside .sidefx/ so git add -A does not pick up the journal.",
   },
 ];

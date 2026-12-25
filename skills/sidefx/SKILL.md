@@ -9,7 +9,7 @@ compatibility: Requires Python >= 3.11 and either an installed `sidefx` or uv (u
 
 **Run `sidefx ...`** (if not on `PATH`, prefix with `uvx sidefx ...`; no `uv`? use `pipx run sidefx ...`). Source: https://github.com/1solomonwakhungu/sidefx (MIT, Python standard library only, zero runtime dependencies).
 
-Local SQLite write-ahead journal for external writes (`git push`, `gh`, `curl`, webhooks, deploy/publish scripts, stdio MCP tool calls) so timeouts, crashes, and retries never double-send, and session receipts come from disk rather than memory.
+Local SQLite write-ahead journal for external writes (`git push`, `gh`, `curl`, webhooks, deploy/publish scripts, stdio MCP tool calls) so a retry after a timeout or crash does not send twice, and session receipts come from disk rather than memory.
 
 ## Trust Boundary
 
@@ -82,7 +82,7 @@ Only when the user asks to protect an MCP server they already have configured. U
 }
 ```
 
-- Mutating tool calls are journaled by SHA-256 hash; raw tool arguments are never stored, and read-only calls pass through untouched.
+- Mutating tool calls are journaled by SHA-256 hash; raw tool arguments are not stored (a reply that echoes them is, up to 1,000 characters), and read-only calls are not journaled.
 - `--deterministic-ids` deduplicates identical calls in the same session and appends `[sidefx] Duplicate call not re-sent` to replayed results; pass a unique `_sidefx_action_id` (stripped before forwarding) only when a second identical write is explicitly intended.
 - Pass `--no-inject-instructions` to disable appending `sidefx` protocol notes to `initialize` instructions; opt into `--restart-on-timeout` only for single-threaded servers that wedge permanently after timeout.
 
@@ -95,7 +95,7 @@ Only when the user asks to protect an MCP server they already have configured. U
 | Action ID, session ID, actor, tool name, status, attempt, timestamps | Raw CLI arguments (`argv`) |
 | SHA-256 hash of argv or MCP tool arguments | Request bodies, HTTP headers, `-u` credentials |
 | Target (`owner/repo`, `remote:ref`, or curl URL without userinfo/query) | Environment variables |
-| Result ref (URL or `ref@sha` from stdout) and last stderr line on failure | Raw MCP tool arguments or full stdout/stderr |
+| Result ref (URL or `ref@sha` from stdout) and last stderr line on failure | Raw MCP tool arguments (unless the reply echoes them) or full stdout/stderr |
 | `git push`: repo path, remote, ref, SHAs; MCP: first 1,000 chars of text result | |
 
 - Token-like URL path segments (such as Slack/Discord/Telegram webhook tokens) are masked automatically; pass `--target <label>` if you want a custom label instead of the URL path.
@@ -120,6 +120,8 @@ sidefx doctor --json              # check PATH, Python >= 3.11, .sidefx.json, jo
 
 ## Limits
 
-- Run from the repo root, or run `sidefx init` once to create `.sidefx.json`; otherwise the journal defaults to `<cwd>/.sidefx/journal.db`, and a retry from another directory will miss earlier rows.
+- Inside a git repository all folders share the journal at the repository root. Outside one, run `sidefx init` once; otherwise the journal defaults to `<cwd>/.sidefx/journal.db`, and a retry from another directory misses earlier rows.
+- `.sidefx.json` preflight rules apply to MCP calls only, not to `sidefx wrap`.
+- Keep `-f` on `curl`: without it an HTTP 500 exits 0 and is recorded as confirmed.
 - Wrapped `gh` commands (and `curl` POSTs to the GitHub REST API) append an HTML comment marker (`<!-- sidefx:id=... -->`) containing only the action ID to the body for crash reconciliation.
 - Do not wrap local-only commands (`git commit`, `pytest`, builds) or read-only lookups.
