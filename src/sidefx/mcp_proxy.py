@@ -33,6 +33,7 @@ from sidefx.guidance import (
     payload_mismatch_message,
     preflight_denied_message,
     replay_notice,
+    upstream_unavailable_message,
 )
 from sidefx.journal import (
     ActionRecord,
@@ -47,7 +48,7 @@ from sidefx.journal import (
     compute_payload_hash,
     resolve_db_path,
 )
-from sidefx.preflight import ToolKind, evaluate_preflight
+from sidefx.preflight import ToolKind, classify_known_tool, evaluate_preflight
 from sidefx.session import ENV_SESSION_ID as ENV_SESSION_ID
 from sidefx.session import resolve_session_id
 
@@ -57,6 +58,7 @@ _MAX_CONFIRMED_CACHE_ENTRIES = 256
 _MAX_CONFIRMED_CACHE_BYTES = 8 * 1024 * 1024  # 8 MiB total in-memory replay cache budget
 _MAX_SINGLE_CACHE_BYTES = 1 * 1024 * 1024  # Skip caching individual responses > 1 MiB
 _SHUTDOWN_GRACE_SECONDS = 2.0
+_TERMINATED_WAIT_SECONDS = 5.0
 _MAX_REF_LENGTH = 500
 _MAX_SUMMARY_LENGTH = 1000
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
@@ -68,6 +70,18 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     r"econnreset|connection\s+(?:reset|aborted|closed)|socket\s+hang\s+up|"
     r"broken\s+pipe|epipe|eof\s+before|unexpected\s+eof|"
     r"fetch\s+failed|network\s+error|econnaborted|"
+    # Transport failures as worded by Go, Swift, Python and Node HTTP clients.
+    r"connection\s+(?:was\s+|has\s+been\s+)?(?:lost|abort)|closed\s+network\s+connection|"
+    r"server\s+disconnected|remote\s+end\s+closed|other\s+side\s+closed|premature\s+close|"
+    r"incompleteread|eof\s+occurred|:\s*eof\s*$|"
+    r"(?:operation|request|stream|response\s+body)\b.{0,200}\baborted|"
+    # A bare "canceled", "terminated" or "internal error" gives no reason at all.
+    r"request\s+(?:was\s+)?cancell?ed|"
+    r"(?:^|(?<!status)(?<!state):\s*)(?:cancell?ed|terminated|internal\s+error)\.?\s*$|"
+    r"internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out|"
+    r"(?:http(?:\s+(?:error|status))?|status(?:\s+code)?|returned)\s*:?\s*5\d\d\b(?!\s+\w+s\b)|"
+    # MCP SDKs validate the output only after the tool has run.
+    r"output\s+validation\s+error|"
     r"502\s+bad\s+gateway|503\s+service|504\s+gateway|"
     r"(?:http(?:\s+(?:error|status))?|status(?:\s+code)?)\s*:?\s*(?:502|503|504)\b"
     r")",
@@ -363,6 +377,7 @@ def _result_with_replay_notice(record: ActionRecord, cached_bytes: bytes | None)
             tool_name=record.tool_name,
             action_id=record.action_id,
             status=record.status.value,
+            full_result=base is not None,
         ),
     }
     content = result.get("content")
@@ -753,6 +768,26 @@ def _kill_upstream_tree(proc: subprocess.Popen[bytes], pgid: int | None) -> bool
     return proc.poll() is not None
 
 
+class _ProxyTerminated(BaseException):
+    """Raised in the main thread when the proxy receives SIGTERM or SIGHUP."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"Terminated by signal {signum}")
+
+
+def _raise_proxy_terminated(signum: int, _frame: Any) -> None:
+    # A client may repeat the signal while the server is being stopped.
+    for sig in (*_termination_signals(), signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise _ProxyTerminated(signum)
+
+
+def _termination_signals() -> list[signal.Signals]:
+    names = ("SIGTERM", "SIGHUP")
+    return [getattr(signal, name) for name in names if hasattr(signal, name)]
+
+
 class MCPProxy:
     """Transparent stdio JSON-RPC 2.0 MCP proxy with write-ahead journaling."""
 
@@ -814,6 +849,9 @@ class MCPProxy:
         self._upstream_env = upstream_env
 
         self._proxy_nonce = os.urandom(8).hex()
+        # Learned from the server's `tools/list` replies.
+        self._read_only_hint_tools: set[str] = set()
+        self._output_schema_tools: set[str] = set()
         self._seq_counter = 0
 
         self._client_write_lock = threading.Lock()
@@ -1452,6 +1490,7 @@ class MCPProxy:
                             if generation != self._upstream_generation:
                                 continue
                             self._pending_passthrough.pop(_rpc_id_key(msg_id), None)
+                        self._observe_tools_list(msg)
                         msg = self._maybe_inject_init_instructions(msg_id, msg)
 
                     # Passthrough response, notification, or server-initiated request.
@@ -1477,6 +1516,50 @@ class MCPProxy:
                         proc.terminate()
         finally:
             self._fail_all_inflight_on_upstream_eof(generation)
+
+    def _observe_tools_list(self, msg: dict[str, Any]) -> None:
+        """Remember which tools the server declares read-only or gives an output schema."""
+        result = msg.get("result")
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            return
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                continue
+            name = tool["name"]
+            annotations = tool.get("annotations")
+            read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+            has_schema = isinstance(tool.get("outputSchema"), dict)
+            with self._state_lock:
+                for names, present in (
+                    (self._read_only_hint_tools, read_only),
+                    (self._output_schema_tools, has_schema),
+                ):
+                    if present:
+                        names.add(name)
+                    else:
+                        names.discard(name)
+
+    def _is_read_only_call(self, tool_name: str, kind: ToolKind) -> bool:
+        """Use the server's ``readOnlyHint`` only for names sidefx cannot classify itself."""
+        if kind != ToolKind.MUTATE:
+            return kind == ToolKind.READ
+        with self._state_lock:
+            hinted = tool_name in self._read_only_hint_tools
+        return hinted and classify_known_tool(tool_name, self._config) is None
+
+    def _mark_unstructured_replay(self, tool_name: str, result: dict[str, Any]) -> bool:
+        """Keep SDK clients from rejecting a replay that lost its ``structuredContent``.
+
+        They raise for a tool with an output schema unless the result is an error, and the
+        agent would then see neither the outcome nor the duplicate notice.
+        """
+        with self._state_lock:
+            has_schema = tool_name in self._output_schema_tools
+        if has_schema and "structuredContent" not in result:
+            result["isError"] = True
+            return True
+        return False
 
     def _stderr_pump_loop(self, upstream_stderr: BinaryIO) -> None:
         write_failed = False
@@ -1519,16 +1602,18 @@ class MCPProxy:
             (record.actor, record.target, record.action_id)
         )
         if announce:
-            self._send_client_message(
-                _jsonrpc_result_response(
-                    client_id, _result_with_replay_notice(record, cached_bytes)
-                )
-            )
+            result = _result_with_replay_notice(record, cached_bytes)
+            self._mark_unstructured_replay(record.tool_name, result)
+            self._send_client_message(_jsonrpc_result_response(client_id, result))
             return
         if cached_bytes is not None:
             self._write_client_bytes(_build_cached_response_frame(client_id, cached_bytes))
             return
-        self._send_client_message(_jsonrpc_result_response(client_id, _build_replay_result(record)))
+        result = _build_replay_result(record)
+        if self._mark_unstructured_replay(record.tool_name, result):
+            # Shown as an error, so it needs the text that says it is not a failure.
+            result = {**_result_with_replay_notice(record, None), "isError": True}
+        self._send_client_message(_jsonrpc_result_response(client_id, result))
 
     def _is_action_active_on_upstream(self, action_id: str) -> tuple[bool, bool]:
         """Return ``(in_pending, in_timed_out_while_alive)`` for ``action_id``."""
@@ -1731,7 +1816,7 @@ class MCPProxy:
 
         # Read-only calls pass straight through without journaling after preflight passes
         # (stripping any private `_sidefx_*` keys so strict upstream schemas accept them).
-        if preflight_res.tool_kind == ToolKind.READ:
+        if self._is_read_only_call(tool_name, preflight_res.tool_kind):
             if len(forwarded_args) != len(tool_args):
                 read_msg = dict(msg)
                 read_params = dict(params)
@@ -1876,7 +1961,7 @@ class MCPProxy:
                     _jsonrpc_error_response(
                         client_id,
                         ERR_UPSTREAM_UNAVAILABLE,
-                        f"Upstream MCP server unavailable: {detail}",
+                        upstream_unavailable_message(detail),
                         data={
                             "kind": "upstream_unavailable",
                             "action_id": record.action_id,
@@ -2047,7 +2132,7 @@ class MCPProxy:
                     _jsonrpc_error_response(
                         client_id,
                         ERR_UPSTREAM_UNAVAILABLE,
-                        "Upstream MCP server is unavailable",
+                        upstream_unavailable_message("upstream MCP server is not running"),
                         data={"kind": "upstream_unavailable"},
                     )
                 )
@@ -2417,24 +2502,45 @@ class MCPProxy:
             return 1
 
         try:
-            while True:
-                raw_line, overflowed = self._read_framed_line(self._client_in)
-                if raw_line is None:
-                    break
-                self._handle_client_line(raw_line, overflowed)
-        finally:
+            try:
+                while True:
+                    raw_line, overflowed = self._read_framed_line(self._client_in)
+                    if raw_line is None:
+                        break
+                    self._handle_client_line(raw_line, overflowed)
+            except _ProxyTerminated:
+                raise  # Do not wait for calls in flight; they may take the whole timeout.
+            except BaseException:
+                self._shutdown()
+                raise
             self._shutdown()
+        except _ProxyTerminated as exc:
+            # The server runs in its own process group, so it would outlive the proxy. Stopping
+            # it also settles calls still in flight as `unknown`.
+            with self._state_lock:
+                proc, pgid = self._proc, self._proc_pgid
+            if proc is not None:
+                _kill_upstream_tree(proc, pgid)
+            if not self._shutdown(max_wait=_TERMINATED_WAIT_SECONDS):
+                # A client that stopped reading stdout blocks the writer thread for good, and
+                # Python cannot exit normally while that thread holds the stdout lock.
+                os._exit(128 + exc.signum)
+            return 128 + exc.signum
 
         with self._state_lock:
             return 1 if self._reader_fatal_error else 0
 
-    def _shutdown(self) -> None:
+    def _shutdown(self, *, max_wait: float = math.inf) -> bool:
+        """Settle calls in flight and stop the server; ``False`` if ``max_wait`` ran out."""
+        deadline = time.monotonic() + max_wait
         # Wait for in-flight intercepted mutations AND active timer/response finalizers
         # to finish writing SQLite and client responses before closing upstream stdin.
         with self._pending_cond:
             while (
                 self._pending_mutations and not self._upstream_closed
             ) or self._active_finalizers > 0:
+                if time.monotonic() >= deadline:
+                    return False
                 self._pending_cond.wait(timeout=0.5)
             proc = self._proc
             pgid = self._proc_pgid
@@ -2470,6 +2576,8 @@ class MCPProxy:
                     entry.timer.cancel()
             self._pending_mutations.clear()
             while self._active_finalizers > 0:
+                if time.monotonic() >= deadline:
+                    return False
                 self._pending_cond.wait(timeout=0.5)
 
         if proc is not None:
@@ -2479,6 +2587,7 @@ class MCPProxy:
             if proc.stderr is not None and (stderr_thread is None or not stderr_thread.is_alive()):
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
+        return True
 
 
 def _positive_finite_float(raw: str) -> float:
@@ -2614,4 +2723,13 @@ def handle_mcp_proxy_cli(args: argparse.Namespace, config: SidefxConfig) -> int:
             inject_instructions=parsed.inject_instructions,
             restart_on_timeout=parsed.restart_on_timeout,
         )
-        return proxy.run()
+        previous = {
+            sig: signal.signal(sig, _raise_proxy_terminated)
+            for sig in _termination_signals()
+            if signal.getsignal(sig) != signal.SIG_IGN
+        }
+        try:
+            return proxy.run()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)

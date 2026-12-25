@@ -423,6 +423,9 @@ def _parse_tools_config(raw: Any) -> ToolClassificationConfig:
         else DEFAULT_MUTATE_PREFIXES
     )
 
+    # `get_*` means the same as `get_` here; matched literally, the star would match nothing.
+    read_prefixes = tuple(p.rstrip("*") for p in read_prefixes)
+    mutate_prefixes = tuple(p.rstrip("*") for p in mutate_prefixes)
     prefix_overlap = sorted(set(read_prefixes) & set(mutate_prefixes))
     if prefix_overlap:
         names = ", ".join(repr(n) for n in prefix_overlap)
