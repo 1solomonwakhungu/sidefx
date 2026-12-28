@@ -716,9 +716,9 @@ def inspect_git_push(
     )
 
 
-# git prints these before it has sent anything: no local ref, no destination, or no answer to
-# the first contact ("Could not read from remote repository" and "unable to access" are only
-# printed while the remote's ref list is being read).
+# git prints these before it has sent anything: no local ref, no remote ref to delete, no
+# destination, or no answer to the first contact ("Could not read from remote repository" and
+# "unable to access" are only printed while the remote's ref list is being read).
 _PUSH_NOT_SENT_RE = re.compile(
     r"^(?:"
     r"fatal: The current branch .+ has no upstream branch\.|"
@@ -728,7 +728,8 @@ _PUSH_NOT_SENT_RE = re.compile(
     r"fatal: .+ does not appear to be a git repository|"
     r"fatal: Could not read from remote repository\.|"
     r"fatal: unable to access |"
-    r"error: src refspec .+ does not match any"
+    r"error: src refspec .+ does not match any|"
+    r"error: unable to delete '.+': remote ref does not exist"
     r")",
     re.MULTILINE,
 )
