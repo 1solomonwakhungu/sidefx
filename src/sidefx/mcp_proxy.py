@@ -53,6 +53,7 @@ from sidefx.session import ENV_SESSION_ID as ENV_SESSION_ID
 from sidefx.session import resolve_session_id
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB per newline-delimited JSON-RPC frame
+_OVERSIZED_EDGE_BYTES = 4096  # Kept from each end of an oversized reply, to find its id
 _MAX_TIMED_OUT_HISTORY = 10_000
 _MAX_CONFIRMED_CACHE_ENTRIES = 256
 _MAX_CONFIRMED_CACHE_BYTES = 8 * 1024 * 1024  # 8 MiB total in-memory replay cache budget
@@ -194,6 +195,40 @@ def _is_valid_jsonrpc_id(rpc_id: Any) -> bool:
     if isinstance(rpc_id, float):
         return math.isfinite(rpc_id)
     return False
+
+
+_JSON_ID = rb'"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+)'
+_JSON_VERSION = rb'"jsonrpc"\s*:\s*"2\.0"'
+_REPLY_START_RE = re.compile(
+    rb"\s*\{\s*(?:" + _JSON_VERSION + rb"\s*,\s*)?(?:" + _JSON_ID + rb"\s*,\s*)?"
+    rb"(?:" + _JSON_VERSION + rb'\s*,\s*)?"(?:result|error)"\s*:'
+)
+_REPLY_END_RE = re.compile(
+    rb",\s*(?:" + _JSON_VERSION + rb"\s*,\s*)?" + _JSON_ID + rb"\s*"
+    rb"(?:,\s*" + _JSON_VERSION + rb"\s*)?\}\s*\Z"
+)
+
+
+def _oversized_reply_id(head: bytes, tail: bytes) -> str | int | None:
+    """Read the ``id`` of a JSON-RPC reply that is too large to parse from its two ends.
+
+    SDKs write ``id`` either before or after ``result``. Only those two places are read, so an
+    ``id`` inside the result is never mistaken for it.
+    """
+    start = _REPLY_START_RE.match(head)
+    if start is None:
+        return None
+    raw = start.group(1)
+    if raw is None:
+        end = _REPLY_END_RE.search(tail)
+        if end is None:
+            return None
+        raw = end.group(1)
+    try:
+        rpc_id = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return rpc_id if isinstance(rpc_id, (str, int)) else None
 
 
 def _rpc_id_key(rpc_id: Any) -> tuple[type, Any]:
@@ -976,22 +1011,29 @@ class MCPProxy:
             except (BrokenPipeError, OSError, ValueError):
                 return False
 
-    def _read_framed_line(self, stream: BinaryIO) -> tuple[bytes | None, bool]:
+    def _read_framed_line(
+        self, stream: BinaryIO, *, keep_edges: bool = False
+    ) -> tuple[bytes | None, bool]:
         """Read one newline-delimited frame up to ``MAX_MESSAGE_BYTES``.
 
         Returns ``(line_bytes, overflowed)``. Returns ``(None, False)`` on EOF.
+
+        An oversized frame is returned empty. With ``keep_edges``, ``line_bytes`` holds its first
+        and last bytes instead, separated by a newline.
         """
         chunk = stream.readline(MAX_MESSAGE_BYTES + 1)
         if not chunk:
             return None, False
         if len(chunk) > MAX_MESSAGE_BYTES:
+            head, tail = chunk[:_OVERSIZED_EDGE_BYTES], chunk[-_OVERSIZED_EDGE_BYTES:]
             if not chunk.endswith(b"\n"):
                 # Drain remainder of oversized line so framing stays synchronized.
                 while True:
                     extra = stream.readline(65536)
+                    tail = (tail + extra)[-_OVERSIZED_EDGE_BYTES:]
                     if not extra or extra.endswith(b"\n"):
                         break
-            return b"", True
+            return (head + b"\n" + tail if keep_edges else b""), True
         return chunk, False
 
     def _record_timed_out_entry_locked(self, entry: _InFlightMutation) -> None:
@@ -1165,6 +1207,8 @@ class MCPProxy:
         self,
         upstream_id: str,
         msg: dict[str, Any],
+        *,
+        no_result_detail: str = "upstream MCP response missing valid 'result' object",
     ) -> bool:
         """Handle an upstream JSON-RPC response if it matches an intercepted mutation.
 
@@ -1256,7 +1300,7 @@ class MCPProxy:
                     self._log_err(f"failed to mark action {entry.action_id} failed: {exc}")
             elif "result" not in msg or not isinstance(msg["result"], dict):
                 # Missing or non-object result in tools/call response -> outcome is ambiguous!
-                detail = "upstream MCP response missing valid 'result' object"
+                detail = no_result_detail
                 try:
                     self._journal.mark_unknown(
                         self._actor,
@@ -1461,11 +1505,12 @@ class MCPProxy:
     def _upstream_reader_loop(self, upstream_stdout: BinaryIO, generation: int) -> None:
         try:
             while True:
-                raw_line, overflowed = self._read_framed_line(upstream_stdout)
+                raw_line, overflowed = self._read_framed_line(upstream_stdout, keep_edges=True)
                 if raw_line is None:
                     break
                 if overflowed:
                     self._log_err("dropped oversized frame from upstream MCP server")
+                    self._answer_oversized_reply(raw_line, generation)
                     continue
                 if not raw_line.strip():
                     continue
@@ -1530,6 +1575,34 @@ class MCPProxy:
                         proc.terminate()
         finally:
             self._fail_all_inflight_on_upstream_eof(generation)
+
+    def _answer_oversized_reply(self, edges: bytes, generation: int) -> None:
+        """Tell the client that a reply was dropped, so that it does not wait for it."""
+        head, _, tail = edges.partition(b"\n")
+        rpc_id = _oversized_reply_id(head, tail)
+        if rpc_id is None:
+            return
+        detail = f"upstream MCP reply exceeds the {MAX_MESSAGE_BYTES} bytes limit and was dropped"
+        with self._state_lock:
+            if generation != self._upstream_generation:
+                return
+        if isinstance(rpc_id, str) and self._handle_upstream_response_for_mutation(
+            rpc_id, {"jsonrpc": "2.0", "id": rpc_id}, no_result_detail=detail
+        ):
+            return
+        key = _rpc_id_key(rpc_id)
+        with self._state_lock:
+            if self._pending_passthrough.pop(key, None) is None:
+                return
+            self._pending_init_ids.discard(key)
+        self._send_client_message(
+            _jsonrpc_error_response(
+                rpc_id,
+                JSONRPC_INTERNAL_ERROR,
+                f"Reply too large: {detail}",
+                data={"kind": "reply_too_large", "limit_bytes": MAX_MESSAGE_BYTES},
+            )
+        )
 
     def _observe_tools_list(self, msg: dict[str, Any]) -> None:
         """Remember which tools the server declares read-only or gives an output schema."""
