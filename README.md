@@ -354,6 +354,7 @@ How rules apply:
 - Rules cover MCP calls that go through `sidefx mcp-proxy`. `sidefx wrap` does not check them.
 - The proxy reads `.sidefx.json` when it starts. Restart it (or your MCP client) after an edit.
 - The nearest `.sidefx.json` wins, up to the root of the git repository. A file in a subfolder replaces the outer one, and a file above the repository is not used.
+- After the server lists its tools, the proxy prints a warning to stderr for each rule that matches none of them, for example because of a typo in the name.
 - `"tool": "*"` also matches read-only tools.
 - `mcp__github__create_issue` is accepted as a name for `create_issue`, on every proxied server.
 - `min`/`max` accept numbers only, and `allow`/`deny` accept text only. Lists are checked item by item. An argument of another type is denied.

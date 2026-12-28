@@ -48,7 +48,12 @@ from sidefx.journal import (
     compute_payload_hash,
     resolve_db_path,
 )
-from sidefx.preflight import ToolKind, classify_known_tool, evaluate_preflight
+from sidefx.preflight import (
+    ToolKind,
+    classify_known_tool,
+    evaluate_preflight,
+    unmatched_rule_tools,
+)
 from sidefx.session import ENV_SESSION_ID as ENV_SESSION_ID
 from sidefx.session import resolve_session_id
 
@@ -866,6 +871,8 @@ class MCPProxy:
         # Learned from the server's `tools/list` replies.
         self._read_only_hint_tools: set[str] = set()
         self._output_schema_tools: set[str] = set()
+        self._listed_tools: set[str] = set()
+        self._rules_checked = False
         self._seq_counter = 0
 
         self._client_write_lock = threading.Lock()
@@ -1534,7 +1541,9 @@ class MCPProxy:
     def _observe_tools_list(self, msg: dict[str, Any]) -> None:
         """Remember which tools the server declares read-only or gives an output schema."""
         result = msg.get("result")
-        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(result, dict):
+            return
+        tools = result.get("tools")
         if not isinstance(tools, list):
             return
         for tool in tools:
@@ -1553,6 +1562,23 @@ class MCPProxy:
                         names.add(name)
                     else:
                         names.discard(name)
+                self._listed_tools.add(name)
+        if not result.get("nextCursor"):  # a paged list is complete only with its last page
+            self._warn_about_unmatched_rules()
+
+    def _warn_about_unmatched_rules(self) -> None:
+        """Warn once about preflight rules that apply to none of the server's tools."""
+        with self._state_lock:
+            if self._rules_checked or not self._listed_tools:
+                return
+            self._rules_checked = True
+            listed = set(self._listed_tools)
+        for tool in unmatched_rule_tools(listed, self._config):
+            self._log_err(
+                f"WARNING: preflight rule for tool {tool!r} matches none of the {len(listed)} "
+                "tool(s) this server lists, so it has no effect here. Check the spelling, or "
+                "ignore this if the rule is meant for another server."
+            )
 
     def _is_read_only_call(self, tool_name: str, kind: ToolKind) -> bool:
         """Use the server's ``readOnlyHint`` only for names sidefx cannot classify itself."""
