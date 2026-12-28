@@ -97,7 +97,17 @@ _AMBIGUOUS_ERROR_RE = re.compile(
 # The MCP Python SDK reports an unexpected exception inside a tool as exactly
 # "Error executing tool <name>" and withholds the reason, so the write may have landed.
 # Deliberate tool failures and argument validation errors continue with ": <details>".
-_BARE_TOOL_CRASH_RE = re.compile(r"\s*(?:Error executing tool [^\s:]+(?::\s*|\s*$))+")
+# A crash inside a resource that the tool read is reported by its URI only.
+_BARE_TOOL_CRASH_RE = re.compile(
+    r"\s*(?:Error executing tool \S*[^\s:](?::\s*|\s*$))+"
+    r"(?:Error (?:reading resource|creating resource from template) \S+\s*)?"
+)
+# SDK 1.x validates the return value after the tool has run and reports a mismatch with the same
+# prefix. Rejected arguments, which never reach the tool, name the model "<function>Arguments".
+_OUTPUT_VALIDATION_RE = re.compile(
+    r"\s*(?:Error executing tool \S*[^\s:]:\s+)+"
+    r"\d+ validation errors? for (?!\S*Arguments(?:\s|$))\S"
+)
 
 # Standard JSON-RPC 2.0 and sidefx application error codes
 JSONRPC_PARSE_ERROR = -32700
@@ -268,6 +278,7 @@ def _is_ambiguous_error_text(error_text: str | None) -> bool:
     return (
         _AMBIGUOUS_ERROR_RE.search(error_text) is not None
         or _BARE_TOOL_CRASH_RE.fullmatch(error_text) is not None
+        or _OUTPUT_VALIDATION_RE.match(error_text) is not None
     )
 
 

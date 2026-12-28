@@ -622,18 +622,46 @@ def test_bare_python_sdk_tool_crash_is_ambiguous() -> None:
         "Error executing tool create_refund:",
         "Error executing tool outer: Error executing tool inner:",
         "Error executing tool outer: Error executing tool inner",
+        "Error executing tool billing:create_refund",
+        "Error executing tool billing:create_refund: ",
+        "Error executing tool create_refund: Error reading resource file:///rates.json",
+        "Error executing tool create_refund: Error creating resource from template rates://eu",
     ):
         assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"
 
     for msg in (
         "Error executing tool create_refund: amount must be positive",
         "Error executing tool outer: Error executing tool inner: card declined",
+        "Error executing tool billing:create_refund: amount must be positive",
+        "Error executing tool create_refund: Error reading resource file:///rates.json: bad rate",
+        "Error executing tool create_refund: Unknown resource: file:///rates.json",
         "Validation failed. Error executing tool create_refund",
     ):
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
 
-def test_mcp_proxy_does_not_resend_after_bare_sdk_tool_crash(tmp_path: Path) -> None:
+def test_python_sdk_output_validation_error_is_ambiguous() -> None:
+    details = "\nresult\n  Input should be a valid integer [type=int_parsing]"
+    for model in ("create_refundOutput", "create_refundDictOutput", "Refund"):
+        msg = f"Error executing tool create_refund: 1 validation error for {model}{details}"
+        assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"
+
+    # Rejected arguments never reach the tool, so nothing was written.
+    for count in ("1 validation error", "2 validation errors"):
+        msg = f"Error executing tool create_refund: {count} for create_refundArguments{details}"
+        assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "Error executing tool create_refund",
+        "Error executing tool billing:create_refund",
+        "Error executing tool create_refund: Error reading resource file:///rates.json",
+        "Error executing tool create_refund: 1 validation error for create_refundOutput\nresult",
+    ],
+)
+def test_mcp_proxy_does_not_resend_after_sdk_tool_crash(tmp_path: Path, error_text: str) -> None:
     writes = tmp_path / "writes.txt"
     server_script = tmp_path / "crashing_upstream.py"
     server_script.write_text(
@@ -643,7 +671,7 @@ def test_mcp_proxy_does_not_resend_after_bare_sdk_tool_crash(tmp_path: Path) -> 
         "    m = json.loads(line)\n"
         "    if m.get('method') != 'tools/call': continue\n"
         f"    with open({str(writes)!r}, 'a') as f: f.write('refund\\n')\n"
-        "    txt = 'Error executing tool create_refund'\n"
+        f"    txt = {error_text!r}\n"
         "    result = {'isError': True, 'content': [{'type': 'text', 'text': txt}]}\n"
         "    resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': result}\n"
         "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
