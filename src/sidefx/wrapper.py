@@ -2151,7 +2151,11 @@ def wrap_command(
         else:
             if record.status == ActionStatus.PENDING:
                 extra = " (action is still pending; reconcile explicitly before retrying)"
-            elif cooldown_active:
+            elif (
+                cooldown_active
+                and outcome.reconciler_name is not None
+                and plan.meta.get("reconcilable") is not False
+            ):
                 age_desc = f"{age_seconds:.1f}s" if age_seconds is not None else "unknown"
                 extra = (
                     f" (recently marked unknown {age_desc} ago; wait for "

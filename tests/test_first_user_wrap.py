@@ -1212,3 +1212,20 @@ def test_reconcile_against_another_api_proves_nothing(hub: Hub, web: Web) -> Non
     web.body = b"[]"
     assert main(["reconcile", "--db", str(hub.db), "--all", "--github-api-url", web.url]) == 1
     assert rows(hub.db)[0].status == ActionStatus.UNKNOWN
+
+
+def test_timed_out_unreconcilable_command_does_not_advise_waiting_for_cooldown(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "journal.db"
+    assert wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2")) == 124
+    capfd.readouterr()
+
+    assert (
+        wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2"))
+        == EXIT_OUTCOME_UNKNOWN
+    )
+    err = capfd.readouterr().err
+    assert "No reconciler covers this command" in err
+    assert "cooldown" not in err
+    assert "wait for" not in err
