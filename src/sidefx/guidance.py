@@ -17,7 +17,6 @@ from typing import Any
 
 from sidefx._redact import redact_secrets_in_text
 from sidefx.journal import PayloadMismatchError
-from sidefx.receipt import find_installed_sidefx, running_from_tool_cache
 
 OUTCOME_UNKNOWN_BANNER = "OUTCOME UNKNOWN — reconcile before retrying"
 
@@ -50,6 +49,8 @@ def _option(flag: str, value: str | Path | None) -> str:
 
 def _sidefx_cli_prefix() -> str:
     """Return ``uvx sidefx`` (or ``pipx run sidefx``) when invoked from a temporary tool cache."""
+    from sidefx.receipt import find_installed_sidefx, running_from_tool_cache
+
     exe = Path(sys.executable).as_posix()
     if running_from_tool_cache(exe) and not find_installed_sidefx():
         if "pipx" in exe.lower() and not shutil.which("uvx") and shutil.which("pipx"):
