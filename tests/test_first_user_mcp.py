@@ -601,3 +601,52 @@ def test_rules_are_checked_against_every_page_of_tools(tmp_path: Path) -> None:
 
 def test_rules_are_not_reported_for_a_server_without_tools(tmp_path: Path) -> None:
     assert _rule_warnings(tmp_path, ["refund_payment"], [[]]) == []
+
+
+def test_outcome_unknown_uses_uvx_prefix_when_running_from_tool_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sidefx.guidance import (
+        mcp_initialize_instructions,
+        outcome_unknown_data,
+        outcome_unknown_message,
+    )
+
+    uvx_bin = tmp_path / "uv-cache" / "archive-v0" / "abc123" / "bin"
+    uvx_bin.mkdir(parents=True)
+    ephemeral_sidefx = uvx_bin / "sidefx"
+    ephemeral_sidefx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ephemeral_sidefx.chmod(0o755)
+    ephemeral_python = uvx_bin / "python"
+
+    monkeypatch.setattr(sys, "executable", str(ephemeral_python))
+    monkeypatch.setenv("PATH", str(uvx_bin))
+
+    db = tmp_path / "journal.db"
+    msg = outcome_unknown_message(
+        action_id="det-1",
+        marker="m1",
+        detail="Error executing tool create_refund",
+        tool_name="create_refund",
+        db_path=db,
+    )
+    data = outcome_unknown_data("det-1", db_path=db)
+
+    assert "uvx sidefx reconcile" in msg
+    assert "uvx sidefx resolve" in msg
+    assert data["reconcile_command"].startswith("uvx sidefx reconcile ")
+    assert data["resolve_commands"]["landed"].startswith("uvx sidefx resolve ")
+    assert data["resolve_commands"]["not_landed"].startswith("uvx sidefx resolve ")
+    assert "uvx sidefx reconcile" in mcp_initialize_instructions(deterministic_ids=True)
+
+    # Once sidefx is persistently installed on PATH, drop the uvx prefix.
+    global_bin = tmp_path / "global-bin"
+    global_bin.mkdir()
+    installed_sidefx = global_bin / "sidefx"
+    installed_sidefx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    installed_sidefx.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{uvx_bin}{os.pathsep}{global_bin}")
+
+    data_global = outcome_unknown_data("det-1", db_path=db)
+    assert data_global["reconcile_command"].startswith("sidefx reconcile ")
+    assert data_global["resolve_commands"]["landed"].startswith("sidefx resolve ")
