@@ -1452,6 +1452,139 @@ def _reports_lost_reply(stderr: str) -> bool:
     )
 
 
+_READ_ONLY_GIT_SUBCOMMANDS = frozenset(
+    {
+        "blame",
+        "cat-file",
+        "describe",
+        "diff",
+        "for-each-ref",
+        "grep",
+        "help",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "merge-base",
+        "name-rev",
+        "rev-list",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "show-ref",
+        "status",
+        "version",
+    }
+)
+_GIT_GLOBAL_VAL_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_READ_ONLY_GH_GROUPS = frozenset(
+    {
+        "attestation",
+        "cache",
+        "gist",
+        "issue",
+        "label",
+        "pr",
+        "project",
+        "release",
+        "repo",
+        "ruleset",
+        "run",
+        "workflow",
+    }
+)
+_READ_ONLY_GH_VERBS = frozenset({"checks", "diff", "list", "ls", "status", "view"})
+_READ_ONLY_CLI_COMMANDS = frozenset(
+    {
+        "ag",
+        "cat",
+        "cmp",
+        "date",
+        "df",
+        "diff",
+        "du",
+        "env",
+        "fd",
+        "file",
+        "grep",
+        "head",
+        "id",
+        "jq",
+        "less",
+        "ls",
+        "md5",
+        "md5sum",
+        "more",
+        "printenv",
+        "ps",
+        "pwd",
+        "rg",
+        "sha256sum",
+        "shasum",
+        "stat",
+        "tail",
+        "tree",
+        "type",
+        "uname",
+        "wc",
+        "which",
+        "whoami",
+        "yq",
+    }
+)
+
+
+def _is_read_only_cli_command(cmd: Sequence[str]) -> bool:
+    """Return True when ``cmd`` is clearly a read-only CLI invocation."""
+    if not cmd:
+        return False
+    exe = Path(cmd[0]).name.lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    args = list(cmd[1:])
+
+    if exe == "git":
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("-h", "--help", "-v", "--version"):
+                return True
+            if tok in _GIT_GLOBAL_VAL_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return tok in _READ_ONLY_GIT_SUBCOMMANDS
+        return False
+
+    if exe == "gh":
+        words: list[str] = []
+        idx = 0
+        while idx < len(args) and len(words) < 2:
+            tok = args[idx]
+            if tok in ("-R", "--repo"):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            words.append(tok.lower())
+            idx += 1
+        if not words:
+            return any(tok in ("-h", "--help", "--version") for tok in args)
+        first = words[0]
+        if first in ("status", "version", "help", "search"):
+            return True
+        if first == "auth" and len(words) >= 2 and words[1] == "status":
+            return True
+        return first in _READ_ONLY_GH_GROUPS and len(words) >= 2 and words[1] in _READ_ONLY_GH_VERBS
+
+    return exe in _READ_ONLY_CLI_COMMANDS
+
+
 def _is_ambiguous_nonzero_exit(plan: _CommandPlan, returncode: int, stderr: str = "") -> bool:
     """Decide whether a non-zero exit could have occurred AFTER a remote side effect landed.
 
@@ -1904,8 +2037,8 @@ def wrap_command(
 
     notice: str | None = (
         "sidefx: repeats are not blocked without --action-id; pass --action-id <id> to block "
-        "duplicates."
-        if used_fallback_random_id
+        "duplicates, or --random-action-id to hide this notice."
+        if used_fallback_random_id and not _is_read_only_cli_command(cmd)
         else None
     )
     if action_id is not None and begin_res.decision == BeginDecision.PROCEED:

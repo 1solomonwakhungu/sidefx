@@ -237,7 +237,7 @@ Wrap mutating shell commands (`gh`, `git push`, `curl`, deploy scripts). When `-
 - `git push`: derived from `(remote, ref, local_sha)`, so retrying after a timeout reconciles cleanly while pushing a new commit automatically gets a fresh ID (falls back to a random ID for `--tags`, `--all`, `--mirror`, `--follow-tags`, multi-refspec, or a detached `HEAD` without a refspec — pass `--action-id` for those). A `--dry-run` push is not recorded. A forced push that already landed is refused with exit `75` if someone else has pushed since.
 - `gh issue create`, `gh pr create`, `gh issue comment`, `gh pr comment`: derived from `(session_id, normalized_argv)`, so retrying the same command reconciles without double-posting (falls back to a random ID for `--fill`, `--editor`, `--edit-last`, or `--body-file -` — prefer `--body` or pass `--action-id`). `gh pr create` without `--head`, and `gh pr comment` without a PR number, URL or branch, also depend on the current commit. `--web` and `--dry-run` runs are not recorded.
 
-Pass `--action-id <id>` to pin a custom ID, or `--random-action-id` when you intentionally want a duplicate write.
+Pass `--action-id <id>` to pin a custom ID, or `--random-action-id` when you intentionally want a duplicate write (which also hides the missing `--action-id` notice).
 
 ### GitHub issues / PRs / comments (`gh`)
 
