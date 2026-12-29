@@ -29,7 +29,7 @@ from sidefx.journal import (
     resolve_db_path,
 )
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 __all__ = [
     "SCHEMA_VERSION",
