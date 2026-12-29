@@ -291,20 +291,20 @@ export interface InstallMethod {
 
 export const INSTALL_METHODS: InstallMethod[] = [
   {
+    id: "uvx",
+    label: "Try now (uvx)",
+    caption:
+      'Runs in any empty folder with no install: the first call prints "refund sent", and the second replays from .sidefx/journal.db instead of running twice.',
+    command: `for i in 1 2; do uvx sidefx wrap --action-id demo -- echo "refund sent"; done`,
+    copyText: 'for i in 1 2; do uvx sidefx wrap --action-id demo -- echo "refund sent"; done',
+  },
+  {
     id: "uv-pip",
     label: "Install (uv / pip)",
     caption:
       "Install globally with uv tool (or pip install sidefx), then run sidefx init inside your repo.",
     command: `uv tool install sidefx && sidefx init`,
     copyText: "uv tool install sidefx && sidefx init",
-  },
-  {
-    id: "uvx",
-    label: "Zero-Install (uvx)",
-    caption:
-      "Run the self-contained chaos evaluation suite (or uvx sidefx --help) without installing globally.",
-    command: `uvx sidefx eval --verbose`,
-    copyText: "uvx sidefx eval --verbose",
   },
   {
     id: "claude-plugin",
