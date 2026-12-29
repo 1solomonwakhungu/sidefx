@@ -1237,3 +1237,20 @@ def test_wrap_without_action_id_warns_that_repeats_are_not_blocked(
 
     assert wrap(db, "echo", "explicit-rand", options=("--random-action-id",)) == 0
     assert "--action-id" not in capfd.readouterr().err
+
+
+def test_timed_out_unreconcilable_command_does_not_advise_waiting_for_cooldown(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "journal.db"
+    assert wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2")) == 124
+    capfd.readouterr()
+
+    assert (
+        wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2"))
+        == EXIT_OUTCOME_UNKNOWN
+    )
+    err = capfd.readouterr().err
+    assert "No reconciler covers this command" in err
+    assert "cooldown" not in err
+    assert "wait for" not in err
