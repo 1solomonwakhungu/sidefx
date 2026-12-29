@@ -614,28 +614,45 @@ def test_mcp_proxy_ambiguous_error_text_recognizes_http_5xx_variants() -> None:
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
 
-def test_bare_python_sdk_tool_crash_is_ambiguous() -> None:
+def test_python_sdk_tool_errors_are_ambiguous_except_pre_execution() -> None:
+    # Python MCP SDK 1.x sends the exception text ("Error executing tool <name>: <msg>") for
+    # crashes and deliberate failures alike, so both must block blind retries.
     for msg in (
         "Error executing tool create_refund",
         "Error executing tool create_refund\n",
         "Error executing tool create_refund: ",
         "Error executing tool create_refund:",
+        "Error executing tool create_refund: billing did not reply in time",
+        "Error executing tool create_refund: amount must be positive",
         "Error executing tool outer: Error executing tool inner:",
         "Error executing tool outer: Error executing tool inner",
+        "Error executing tool outer: Error executing tool inner: card declined",
+        "Error executing tool outer: Error executing tool inner: 1 validation error for "
+        "innerArguments\namount\n  Field required",
         "Error executing tool billing:create_refund",
         "Error executing tool billing:create_refund: ",
+        "Error executing tool billing:create_refund: amount must be positive",
         "Error executing tool create_refund: Error reading resource file:///rates.json",
+        "Error executing tool create_refund: Error reading resource file:///rates.json: bad rate",
         "Error executing tool create_refund: Error creating resource from template rates://eu",
+        "Error executing tool update_item: Error creating resource from template: "
+        "Error creating resource from template: ",
+        "Error executing tool create_refund: Unknown resource: file:///rates.json",
+        "Error executing tool create_refund: 1 validation error for PaymentArguments\n"
+        "amount\n  Field required",
+        "Error executing tool billing:create-refund: 2 validation errors for "
+        "create_refund_fnArguments\norder_id\n  Field required",
     ):
         assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"
 
+    # Pre-execution rejections and non-SDK sentences never reached the tool body.
     for msg in (
-        "Error executing tool create_refund: amount must be positive",
-        "Error executing tool outer: Error executing tool inner: card declined",
-        "Error executing tool billing:create_refund: amount must be positive",
-        "Error executing tool create_refund: Error reading resource file:///rates.json: bad rate",
-        "Error executing tool create_refund: Unknown resource: file:///rates.json",
+        "Unknown tool: no_such_tool",
+        "Unknown tool: set_timeout",
+        "Input validation error: 'amount' is a required property",
+        "Input validation error: 'timeout' is a required property",
         "Validation failed. Error executing tool create_refund",
+        "Error executing tool because arguments were invalid",
     ):
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
@@ -651,14 +668,27 @@ def test_python_sdk_output_validation_error_is_ambiguous() -> None:
         msg = f"Error executing tool create_refund: {count} for create_refundArguments{details}"
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
+    # Parameters named "timeout" still fail before the tool runs.
+    assert (
+        _is_ambiguous_error_text(
+            "Error executing tool create_job: 1 validation error for create_jobArguments\n"
+            "timeout\n  Field required [type=missing]"
+        )
+        is False
+    )
+
 
 @pytest.mark.parametrize(
     "error_text",
     [
         "Error executing tool create_refund",
+        "Error executing tool create_refund: billing did not reply in time",
         "Error executing tool billing:create_refund",
         "Error executing tool create_refund: Error reading resource file:///rates.json",
+        "Error executing tool update_item: Error creating resource from template: "
+        "Error creating resource from template: ",
         "Error executing tool create_refund: 1 validation error for create_refundOutput\nresult",
+        "Error executing tool create_refund: 1 validation error for PaymentArguments\namount",
     ],
 )
 def test_mcp_proxy_does_not_resend_after_sdk_tool_crash(tmp_path: Path, error_text: str) -> None:
@@ -704,6 +734,343 @@ def test_mcp_proxy_does_not_resend_after_sdk_tool_crash(tmp_path: Path, error_te
         assert response["error"]["code"] == ERR_OUTCOME_UNKNOWN
 
     assert writes.read_text(encoding="utf-8").splitlines() == ["refund"]
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "Unknown tool: no_such_tool",
+        "Input validation error: 'amount' is a required property",
+        "Error executing tool create_refund: 1 validation error for create_refundArguments\n"
+        "amount\n  Field required [type=missing]",
+    ],
+)
+def test_mcp_proxy_allows_retry_after_pre_execution_sdk_rejection(
+    tmp_path: Path, error_text: str
+) -> None:
+    calls = tmp_path / "calls.txt"
+    server_script = tmp_path / "rejecting_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') != 'tools/call': continue\n"
+        f"    with open({str(calls)!r}, 'a') as f: f.write('call\\n')\n"
+        f"    txt = {error_text!r}\n"
+        "    result = {'isError': True, 'content': [{'type': 'text', 'text': txt}]}\n"
+        "    resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': result}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / ".sidefx" / "journal.db"
+    for request_id in ("first", "retry"):
+        request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {"name": "create_refund", "arguments": {"order_id": "order_1"}},
+        }
+        client_out = io.BytesIO()
+        with Journal(db_path) as journal:
+            proxy = MCPProxy(
+                [sys.executable, str(server_script)],
+                journal=journal,
+                target="mcp:shop",
+                session_id="same-session",
+                deterministic_ids=True,
+                client_in=io.BytesIO((json.dumps(request) + "\n").encode("utf-8")),
+                client_out=client_out,
+                err_stream=io.BytesIO(),
+            )
+            assert proxy.run() == 0
+        response = json.loads(client_out.getvalue().decode("utf-8").splitlines()[-1])
+        assert response["id"] == request_id
+        assert response["result"]["isError"] is True
+
+    assert calls.read_text(encoding="utf-8").splitlines() == ["call", "call"]
+
+
+def test_mcp_proxy_renamed_tool_uses_input_schema_title_but_blocks_internal_arguments_model(
+    tmp_path: Path,
+) -> None:
+    calls = tmp_path / "calls.txt"
+    server_script = tmp_path / "renamed_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "TOOLS = [{\n"
+        "    'name': 'billing:create-refund',\n"
+        "    'inputSchema': {'type': 'object', 'title': 'do_refundArguments'},\n"
+        "}]\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'tools/list':\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': TOOLS}}\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        mode = m['params']['arguments'].get('mode')\n"
+        f"        with open({str(calls)!r}, 'a') as f: f.write(str(mode) + '\\n')\n"
+        "        if mode == 'bad_input':\n"
+        "            txt = 'Error executing tool billing:create-refund: 1 validation error for '\n"
+        "            txt += 'do_refundArguments\\namount\\n  Field required'\n"
+        "        else:\n"
+        "            txt = 'Error executing tool billing:create-refund: 1 validation error for '\n"
+        "            txt += 'PaymentArguments\\namount\\n  Field required'\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {\n"
+        "            'isError': True, 'content': [{'type': 'text', 'text': txt}]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "bad_input"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "bad_input"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "internal_model"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "internal_model"}},
+        },
+    ]
+    client_out = io.BytesIO()
+
+    class _OneAtATime(io.RawIOBase):
+        def __init__(self) -> None:
+            self._sent = 0
+
+        def readline(self, size: int | None = -1, /) -> bytes:
+            import time
+
+            deadline = time.monotonic() + 10
+            while client_out.getvalue().count(b"\n") < self._sent:
+                assert time.monotonic() < deadline, "no answer from proxy"
+                time.sleep(0.002)
+            if self._sent == len(requests):
+                return b""
+            self._sent += 1
+            return json.dumps(requests[self._sent - 1]).encode("utf-8") + b"\n"
+
+    db_path = tmp_path / ".sidefx" / "journal.db"
+    with Journal(db_path) as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(server_script)],
+            journal=journal,
+            target="mcp:shop",
+            session_id="same-session",
+            deterministic_ids=True,
+            client_in=_OneAtATime(),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        assert proxy.run() == 0
+
+    by_id = {
+        r["id"]: r
+        for r in (json.loads(line) for line in client_out.getvalue().decode("utf-8").splitlines())
+    }
+    assert by_id[2]["result"]["isError"] is True
+    assert by_id[3]["result"]["isError"] is True
+    assert by_id[4]["error"]["code"] == ERR_OUTCOME_UNKNOWN
+    assert by_id[5]["error"]["code"] == ERR_OUTCOME_UNKNOWN
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "bad_input",
+        "bad_input",
+        "internal_model",
+    ]
+
+
+def test_mcp_proxy_read_only_tool_sdk_error_is_not_blocked(tmp_path: Path) -> None:
+    calls = tmp_path / "calls.txt"
+    server_script = tmp_path / "readonly_err_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "TOOLS = [\n"
+        "    {'name': 'get_refund', 'inputSchema': {'type': 'object'}},\n"
+        "    {'name': 'lookup_order', 'inputSchema': {'type': 'object'},\n"
+        "     'annotations': {'readOnlyHint': True}},\n"
+        "]\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'tools/list':\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': TOOLS}}\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        name = m['params']['name']\n"
+        f"        with open({str(calls)!r}, 'a') as f: f.write(name + '\\n')\n"
+        "        txt = f'Error executing tool {name}: order not found'\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {\n"
+        "            'isError': True, 'content': [{'type': 'text', 'text': txt}]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "get_refund", "arguments": {"order_id": "ord-1"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_refund", "arguments": {"order_id": "ord-1"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "lookup_order", "arguments": {"order_id": "ord-1"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_order", "arguments": {"order_id": "ord-1"}},
+        },
+    ]
+    client_out = io.BytesIO()
+
+    class _OneAtATime(io.RawIOBase):
+        def __init__(self) -> None:
+            self._sent = 0
+
+        def readline(self, size: int | None = -1, /) -> bytes:
+            import time
+
+            deadline = time.monotonic() + 10
+            while client_out.getvalue().count(b"\n") < self._sent:
+                assert time.monotonic() < deadline, "no answer from proxy"
+                time.sleep(0.002)
+            if self._sent == len(requests):
+                return b""
+            self._sent += 1
+            return json.dumps(requests[self._sent - 1]).encode("utf-8") + b"\n"
+
+    db_path = tmp_path / ".sidefx" / "journal.db"
+    with Journal(db_path) as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(server_script)],
+            journal=journal,
+            target="mcp:shop",
+            session_id="same-session",
+            deterministic_ids=True,
+            client_in=_OneAtATime(),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        assert proxy.run() == 0
+        assert journal.list_actions() == []
+
+    responses = [json.loads(line) for line in client_out.getvalue().decode("utf-8").splitlines()]
+    tool_replies = [r for r in responses if r["id"] in (2, 3, 4, 5)]
+    assert len(tool_replies) == 4
+    for r in tool_replies:
+        assert "error" not in r
+        assert r["result"]["isError"] is True
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "get_refund",
+        "get_refund",
+        "lookup_order",
+        "lookup_order",
+    ]
+
+
+def test_mcp_proxy_sdk_error_allows_corrected_call_and_one_command_unblock(
+    tmp_path: Path,
+) -> None:
+    import shlex
+
+    from sidefx.cli import main as cli_main
+
+    calls = tmp_path / "calls.txt"
+    server_script = tmp_path / "refund_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') != 'tools/call': continue\n"
+        "    args = m['params']['arguments']\n"
+        f"    with open({str(calls)!r}, 'a') as f: f.write(str(args['amount']) + '\\n')\n"
+        "    if args['amount'] <= 0:\n"
+        "        result = {'isError': True, 'content': [{'type': 'text', "
+        "'text': 'Error executing tool create_refund: amount must be positive'}]}\n"
+        "    else:\n"
+        "        result = {'isError': False, 'content': [{'type': 'text', 'text': 'refunded'}]}\n"
+        "    resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': result}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / ".sidefx" / "journal.db"
+
+    def send_once(req_id: str, amount: float) -> dict[str, object]:
+        req = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": "create_refund",
+                "arguments": {"order_id": "ord-1", "amount": amount},
+            },
+        }
+        client_out = io.BytesIO()
+        with Journal(db_path) as journal:
+            proxy = MCPProxy(
+                [sys.executable, str(server_script)],
+                journal=journal,
+                target="mcp:shop",
+                session_id="same-session",
+                deterministic_ids=True,
+                client_in=io.BytesIO((json.dumps(req) + "\n").encode("utf-8")),
+                client_out=client_out,
+                err_stream=io.BytesIO(),
+            )
+            assert proxy.run() == 0
+        return json.loads(client_out.getvalue().decode("utf-8").splitlines()[-1])
+
+    # 1. Deliberate tool-body rejection is marked unknown and carries the one-command unblock.
+    first = send_once("bad-1", -5)
+    assert first["error"]["code"] == ERR_OUTCOME_UNKNOWN  # type: ignore[index]
+    not_landed_cmd = first["error"]["data"]["resolve_commands"]["not_landed"]  # type: ignore[index]
+    assert not_landed_cmd in first["error"]["message"]  # type: ignore[index]
+
+    # 2. A corrected call has different arguments -> new deterministic ID -> succeeds immediately.
+    corrected = send_once("good-1", 5)
+    assert corrected["result"]["isError"] is False  # type: ignore[index]
+
+    # 3. Running the exact --not-landed command from the message unblocks the original call.
+    argv = shlex.split(not_landed_cmd)
+    assert argv[0] == "sidefx"
+    assert cli_main(argv[1:]) == 0
+    retried = send_once("bad-2", -5)
+    assert retried["error"]["code"] == ERR_OUTCOME_UNKNOWN  # type: ignore[index]
+    assert calls.read_text(encoding="utf-8").splitlines() == ["-5", "5", "-5"]
 
 
 def test_redact_secrets_linear_time_on_long_lines() -> None:
