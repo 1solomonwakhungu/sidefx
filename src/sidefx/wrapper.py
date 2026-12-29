@@ -1807,6 +1807,7 @@ def wrap_command(
     auto_gh_id = False
     gh_extra_payload: dict[str, Any] | None = None
     auto_git_push_id = False
+    used_fallback_random_id = False
     if action_id is not None:
         resolved_action_id = action_id.strip()
         if not resolved_action_id:
@@ -1827,7 +1828,11 @@ def wrap_command(
         elif pre_push_spec is not None:
             derived_id = _derive_git_push_action_id(pre_push_spec, session_id=session_id)
             auto_git_push_id = derived_id is not None
-        resolved_action_id = derived_id or f"cli-{uuid.uuid4().hex[:16]}"
+        if derived_id is not None:
+            resolved_action_id = derived_id
+        else:
+            resolved_action_id = f"cli-{uuid.uuid4().hex[:16]}"
+            used_fallback_random_id = True
 
     def plan_for(argv: Sequence[str], as_recorded_by: str | None = None) -> _CommandPlan:
         return _build_command_plan(
@@ -1897,7 +1902,12 @@ def wrap_command(
             error=payload_mismatch_message(exc, id_source="--action-id", payload_noun="command"),
         )
 
-    notice: str | None = None
+    notice: str | None = (
+        "sidefx: repeats are not blocked without --action-id; pass --action-id <id> to block "
+        "duplicates."
+        if used_fallback_random_id
+        else None
+    )
     if action_id is not None and begin_res.decision == BeginDecision.PROCEED:
         others = [
             row

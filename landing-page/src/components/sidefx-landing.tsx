@@ -80,7 +80,7 @@ export function SidefxLanding({
 }) {
   const [theme, setTheme] = React.useState<"light" | "dark">("light");
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
-  const [installId, setInstallId] = React.useState<InstallMethodId>("uv-pip");
+  const [installId, setInstallId] = React.useState<InstallMethodId>("uvx");
   const [setupTabId, setSetupTabId] = React.useState<SetupTabId>("claude-code");
   const [agentsSnippetOpen, setAgentsSnippetOpen] = React.useState(false);
   const [errorDataOpen, setErrorDataOpen] = React.useState(false);
