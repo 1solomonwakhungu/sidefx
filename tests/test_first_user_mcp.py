@@ -544,3 +544,60 @@ def test_common_secret_shapes_are_redacted(text: str) -> None:
 )
 def test_ordinary_text_is_not_redacted(text: str) -> None:
     assert redact_secrets_in_text(text) == text
+
+
+def _rule_warnings(tmp_path: Path, rule_tools: list[str], pages: list[list[str]]) -> list[str]:
+    """List the server's tools twice, page by page; return the warnings about rules."""
+    script = tmp_path / "pages.py"
+    script.write_text(
+        "import json, sys\n"
+        "pages = json.loads(sys.argv[1])\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    page = int(m['params'].get('cursor', 0))\n"
+        "    result = {'tools': [{'name': n, 'inputSchema': {}} for n in pages[page]]}\n"
+        "    if page + 1 < len(pages):\n"
+        "        result['nextCursor'] = str(page + 1)\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+    requests = tuple(
+        {
+            "jsonrpc": "2.0",
+            "id": i,
+            "method": "tools/list",
+            "params": {"cursor": str(i % len(pages))} if i % len(pages) else {},
+        }
+        for i in range(2 * len(pages))
+    )
+    rules = [{"tool": tool, "arg": "amount", "max": 50} for tool in rule_tools]
+    client_out, err = io.BytesIO(), io.BytesIO()
+    with Journal(tmp_path / "journal.db") as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(script), json.dumps(pages)],
+            journal=journal,
+            config=parse_config({"preflight": {"rules": rules}}),
+            client_in=_OneAtATime(requests, client_out),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=err,
+        )
+        assert proxy.run() == 0
+    return [line for line in err.getvalue().decode().splitlines() if "preflight rule" in line]
+
+
+def test_rule_that_matches_no_tool_is_reported_once(tmp_path: Path) -> None:
+    rules = ["refund_paymnt", "refund_paymnt", "refund_payment", "refund_*", "*"]
+    warnings = _rule_warnings(tmp_path, rules, [["refund_payment", "get_order"]])
+    assert len(warnings) == 1
+    assert "'refund_paymnt'" in warnings[0]
+
+
+def test_rules_are_checked_against_every_page_of_tools(tmp_path: Path) -> None:
+    rules = ["refund_payment", "mcp__shop__get_order", "delete_*"]
+    warnings = _rule_warnings(tmp_path, rules, [["get_order"], ["refund_payment"]])
+    assert len(warnings) == 1
+    assert "'delete_*'" in warnings[0]
+
+
+def test_rules_are_not_reported_for_a_server_without_tools(tmp_path: Path) -> None:
+    assert _rule_warnings(tmp_path, ["refund_payment"], [[]]) == []

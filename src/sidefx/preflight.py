@@ -7,7 +7,7 @@ import ipaddress
 import math
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from email.utils import getaddresses
 from enum import StrEnum
@@ -299,6 +299,15 @@ def _tool_matches_rule(tool_name: str, rule_tool: str) -> bool:
     if _has_glob(rule_tool):
         return fnmatch.fnmatchcase(tool_name, rule_tool)
     return tool_name == rule_tool
+
+
+def unmatched_rule_tools(tool_names: Collection[str], config: SidefxConfig) -> list[str]:
+    """Return the ``tool`` of every preflight rule that applies to none of ``tool_names``."""
+    unmatched: dict[str, None] = {}
+    for rule in _extract_preflight_config(config).rules:
+        if not any(_tool_matches_rule(name, rule.tool) for name in tool_names):
+            unmatched[rule.tool] = None
+    return list(unmatched)
 
 
 @dataclass(frozen=True, slots=True)
