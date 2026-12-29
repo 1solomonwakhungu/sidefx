@@ -22,8 +22,10 @@ from sidefx.journal import Journal
 from sidefx.mcp_proxy import (
     ERR_OUTCOME_UNKNOWN,
     ERR_UPSTREAM_UNAVAILABLE,
+    JSONRPC_INTERNAL_ERROR,
     MCPProxy,
     _is_ambiguous_error_text,
+    _oversized_reply_id,
 )
 from sidefx.preflight import ToolKind, classify_tool, evaluate_preflight
 
@@ -285,6 +287,80 @@ def test_sigterm_stops_the_mcp_server_too(tmp_path: Path, close_stdin_first: boo
         if server_pid:
             with contextlib.suppress(OSError):
                 os.kill(server_pid, signal.SIGKILL)
+
+
+_BIG_REPLY_SERVER = r"""
+import json, sys
+log, id_first = sys.argv[1], sys.argv[2] == "id-first"
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "tools/call":
+        with open(log, "a") as f:
+            f.write(m["params"]["name"] + "\n")
+        text = "x" * m["params"]["arguments"]["size"] + '","id":99}'
+    else:
+        text = "small"
+    # The result has an id of its own at both ends.
+    result = {"id": 98, "content": [{"type": "text", "text": text}], "last": {"id": 97}}
+    if id_first:
+        reply = {"jsonrpc": "2.0", "id": m["id"], "result": result}
+    else:
+        reply = {"result": result, "jsonrpc": "2.0", "id": m["id"]}
+    print(json.dumps(reply), flush=True)
+"""
+
+
+@pytest.mark.parametrize("order", ["id-first", "id-last"])
+@pytest.mark.parametrize("size", [5_000, 200_000])
+def test_reply_over_the_size_limit_is_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str, size: int
+) -> None:
+    monkeypatch.setattr("sidefx.mcp_proxy.MAX_MESSAGE_BYTES", 4_500)
+    script = tmp_path / "big.py"
+    script.write_text(_BIG_REPLY_SERVER, encoding="utf-8")
+    log = tmp_path / "writes.log"
+    requests = (
+        _call("get_report", 1, size=size),
+        _call("get_report", "two", size=size),
+        _call("create_thing", 3, size=size),
+        _call("create_thing", 4, size=size),
+        _call("get_report", 5, size=1),
+    )
+    client_out = io.BytesIO()
+    with Journal(tmp_path / "journal.db") as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(script), str(log), order],
+            journal=journal,
+            deterministic_ids=True,
+            client_in=_OneAtATime(requests, client_out),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        assert proxy.run() == 0
+    responses = [json.loads(line) for line in client_out.getvalue().splitlines()]
+    assert [r["id"] for r in responses] == [1, "two", 3, 4, 5]
+    for read in responses[:2]:
+        assert read["error"]["code"] == JSONRPC_INTERNAL_ERROR
+        assert "4500 bytes limit" in read["error"]["message"]
+    # The write may have landed: say so at once, and do not send it again.
+    assert [r["error"]["code"] for r in responses[2:4]] == [ERR_OUTCOME_UNKNOWN] * 2
+    assert "4500 bytes limit" in responses[2]["error"]["message"]
+    assert log.read_text(encoding="utf-8").split().count("create_thing") == 1
+    assert "result" in responses[4]
+
+
+@pytest.mark.parametrize(
+    ("head", "tail"),
+    [
+        (b'{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage"', b'"x"}}\n'),
+        (b'{"jsonrpc":"2.0","method":"notifications/message"', b'"id":7}\n'),
+        (b'{"jsonrpc":"2.0","result":{"a":1', b'"b":{"id":7}}}\n'),
+        (b'{"result":{"a":1', b'\\",\\"id\\":7}"}\n'),
+        (b"not json", b',"id":7}\n'),
+    ],
+)
+def test_only_the_id_of_a_reply_is_read_from_an_oversized_frame(head: bytes, tail: bytes) -> None:
+    assert _oversized_reply_id(head, tail) is None
 
 
 _BUSY_SERVER = """
