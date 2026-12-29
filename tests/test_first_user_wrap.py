@@ -1212,3 +1212,28 @@ def test_reconcile_against_another_api_proves_nothing(hub: Hub, web: Web) -> Non
     web.body = b"[]"
     assert main(["reconcile", "--db", str(hub.db), "--all", "--github-api-url", web.url]) == 1
     assert rows(hub.db)[0].status == ActionStatus.UNKNOWN
+
+
+def test_wrap_without_action_id_warns_that_repeats_are_not_blocked(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "journal.db"
+    # Running a non-git/gh command without --action-id still runs both times,
+    # and prints one stderr line explaining repeats are not blocked without --action-id.
+    assert wrap(db, "echo", "charged") == 0
+    first = capfd.readouterr()
+    assert first.out.strip() == "charged"
+    assert "--action-id" in first.err
+    assert "not blocked" in first.err
+
+    assert wrap(db, "echo", "charged") == 0
+    second = capfd.readouterr()
+    assert second.out.strip() == "charged"
+    assert "--action-id" in second.err
+
+    # Passing --action-id or --random-action-id stays quiet about the missing flag.
+    assert wrap(db, "echo", "once", options=("--action-id", "demo")) == 0
+    assert "--action-id" not in capfd.readouterr().err
+
+    assert wrap(db, "echo", "explicit-rand", options=("--random-action-id",)) == 0
+    assert "--action-id" not in capfd.readouterr().err
