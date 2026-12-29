@@ -137,7 +137,8 @@ def outcome_unknown_next_steps(
         "(verifies git push and GitHub issue/PR/comment writes read-only).",
         "If it reports no reconciler, check for the write yourself with a read-only "
         f"{retry_noun}, then run `{resolve_command(action_id, landed=True, db_path=db_path)}` "
-        "(add --ref <url-or-id>), or the same command with `--not-landed` if it is absent.",
+        "(add --ref <url-or-id>), or "
+        f"`{resolve_command(action_id, landed=False, db_path=db_path)}` if it is absent.",
         f"Repeat the original {retry_noun} unchanged{with_id}: it returns the recorded result, "
         "or runs again if you recorded --not-landed.",
     ]

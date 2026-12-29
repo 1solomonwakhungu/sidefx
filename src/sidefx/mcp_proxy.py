@@ -100,19 +100,18 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# The MCP Python SDK reports an unexpected exception inside a tool as exactly
-# "Error executing tool <name>" and withholds the reason, so the write may have landed.
-# Deliberate tool failures and argument validation errors continue with ": <details>".
-# A crash inside a resource that the tool read is reported by its URI only.
-_BARE_TOOL_CRASH_RE = re.compile(
-    r"\s*(?:Error executing tool \S*[^\s:](?::\s*|\s*$))+"
-    r"(?:Error (?:reading resource|creating resource from template) \S+\s*)?"
+# The Python MCP SDK wraps every exception raised during a tool call as
+# "Error executing tool <name>" (SDK 2.x withholds unexpected exception text; SDK 1.x
+# appends ": <details>" for crashes and deliberate failures alike). Treat all such
+# replies as ambiguous except top-level pre-execution rejections (Pydantic validation
+# for the tool's own input model, lowlevel JSON Schema "Input validation error:", and
+# "Unknown tool:").
+_PYTHON_SDK_TOOL_ERROR_RE = re.compile(r"\s*Error executing tool \S*[^\s:](?::|\s*$)")
+_SDK_ARG_VALIDATION_RE = re.compile(
+    r"\s*Error executing tool (\S*[^\s:]):\s+[1-9]\d* validation errors? for (\S+)(?:\s|$)"
 )
-# SDK 1.x validates the return value after the tool has run and reports a mismatch with the same
-# prefix. Rejected arguments, which never reach the tool, name the model "<function>Arguments".
-_OUTPUT_VALIDATION_RE = re.compile(
-    r"\s*(?:Error executing tool \S*[^\s:]:\s+)+"
-    r"\d+ validation errors? for (?!\S*Arguments(?:\s|$))\S"
+_PRE_EXECUTION_TOOL_ERROR_RE = re.compile(
+    r"\s*(?:Unknown tool:\s+\S+\s*$|Input validation error:\s)"
 )
 
 # Standard JSON-RPC 2.0 and sidefx application error codes
@@ -312,13 +311,21 @@ def _build_cached_response_frame(client_id: Any, cached_result_json: bytes) -> b
     return b'{"jsonrpc":"2.0","id":' + id_bytes + b',"result":' + cached_result_json + b"}\n"
 
 
-def _is_ambiguous_error_text(error_text: str | None) -> bool:
+def _is_ambiguous_error_text(error_text: str | None, *, arg_model_name: str | None = None) -> bool:
     if not error_text:
         return False
+    if _PRE_EXECUTION_TOOL_ERROR_RE.match(error_text) is not None:
+        return False
+    arg_match = _SDK_ARG_VALIDATION_RE.match(error_text)
+    if arg_match is not None:
+        tool_name, model_name = arg_match.group(1), arg_match.group(2)
+        if model_name == f"{tool_name}Arguments" or (
+            arg_model_name is not None and model_name == arg_model_name
+        ):
+            return False
     return (
         _AMBIGUOUS_ERROR_RE.search(error_text) is not None
-        or _BARE_TOOL_CRASH_RE.fullmatch(error_text) is not None
-        or _OUTPUT_VALIDATION_RE.match(error_text) is not None
+        or _PYTHON_SDK_TOOL_ERROR_RE.match(error_text) is not None
     )
 
 
@@ -917,6 +924,7 @@ class MCPProxy:
         # Learned from the server's `tools/list` replies.
         self._read_only_hint_tools: set[str] = set()
         self._output_schema_tools: set[str] = set()
+        self._tool_arg_model_names: dict[str, str] = {}
         self._listed_tools: set[str] = set()
         self._rules_checked = False
         self._seq_counter = 0
@@ -1191,7 +1199,9 @@ class MCPProxy:
 
         if result.get("isError") is True:
             err_text = _extract_tool_error_text(result)
-            if not _is_ambiguous_error_text(err_text):
+            if not _is_ambiguous_error_text(
+                err_text, arg_model_name=self._tool_arg_model_name(timed_out.tool_name)
+            ):
                 with contextlib.suppress(
                     StaleAttemptError, InvalidStateTransitionError, JournalError
                 ):
@@ -1346,7 +1356,9 @@ class MCPProxy:
                 is_tool_error = result.get("isError") is True
                 if is_tool_error:
                     err_text = _extract_tool_error_text(result)
-                    if _is_ambiguous_error_text(err_text):
+                    if _is_ambiguous_error_text(
+                        err_text, arg_model_name=self._tool_arg_model_name(entry.tool_name)
+                    ):
                         try:
                             self._journal.mark_unknown(
                                 self._actor,
@@ -1637,6 +1649,15 @@ class MCPProxy:
             annotations = tool.get("annotations")
             read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
             has_schema = isinstance(tool.get("outputSchema"), dict)
+            input_schema = tool.get("inputSchema")
+            raw_title = input_schema.get("title") if isinstance(input_schema, dict) else None
+            arg_model = (
+                raw_title
+                if isinstance(raw_title, str)
+                and raw_title.endswith("Arguments")
+                and len(raw_title) > len("Arguments")
+                else None
+            )
             with self._state_lock:
                 for names, present in (
                     (self._read_only_hint_tools, read_only),
@@ -1646,6 +1667,10 @@ class MCPProxy:
                         names.add(name)
                     else:
                         names.discard(name)
+                if arg_model is not None:
+                    self._tool_arg_model_names[name] = arg_model
+                else:
+                    self._tool_arg_model_names.pop(name, None)
                 self._listed_tools.add(name)
         if not result.get("nextCursor"):  # a paged list is complete only with its last page
             self._warn_about_unmatched_rules()
@@ -1663,6 +1688,10 @@ class MCPProxy:
                 "tool(s) this server lists, so it has no effect here. Check the spelling, or "
                 "ignore this if the rule is meant for another server."
             )
+
+    def _tool_arg_model_name(self, tool_name: str) -> str | None:
+        with self._state_lock:
+            return self._tool_arg_model_names.get(tool_name)
 
     def _is_read_only_call(self, tool_name: str, kind: ToolKind) -> bool:
         """Use the server's ``readOnlyHint`` only for names sidefx cannot classify itself."""

@@ -1240,6 +1240,23 @@ def test_wrap_without_action_id_warns_that_repeats_are_not_blocked(
     assert "--action-id" not in capfd.readouterr().err
 
 
+def test_timed_out_unreconcilable_command_does_not_advise_waiting_for_cooldown(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "journal.db"
+    assert wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2")) == 124
+    capfd.readouterr()
+
+    assert (
+        wrap(db, "sleep", "2", options=("--action-id", "demo", "--timeout", "0.2"))
+        == EXIT_OUTCOME_UNKNOWN
+    )
+    err = capfd.readouterr().err
+    assert "No reconciler covers this command" in err
+    assert "cooldown" not in err
+    assert "wait for" not in err
+
+
 def test_wrap_skips_missing_action_id_notice_for_read_only_commands(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -1247,7 +1264,7 @@ def test_wrap_skips_missing_action_id_notice_for_read_only_commands(
     # Fake git/gh scripts so the test does not depend on external network or repo state.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("git", "gh"):
+    for name in ("git", "gh", "fd"):
         script = bin_dir / name
         script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
         script.chmod(0o755)
@@ -1266,8 +1283,12 @@ def test_wrap_skips_missing_action_id_notice_for_read_only_commands(
         captured = capfd.readouterr()
         assert "--action-id" not in captured.err, f"unexpected notice for {argv!r}: {captured.err}"
 
-    # Mutating git/gh commands that fall back to a random ID still warn.
-    assert wrap(db, str(bin_dir / "gh"), "pr", "merge", "1") == 0
-    assert "--action-id" in capfd.readouterr().err
-    assert wrap(db, str(bin_dir / "gh"), "issue", "close", "1", "--comment", "list") == 0
-    assert "--action-id" in capfd.readouterr().err
+    # Mutating commands and wrappers that can execute another command (env, fd) still warn.
+    for argv in (
+        (str(bin_dir / "gh"), "pr", "merge", "1"),
+        (str(bin_dir / "gh"), "issue", "close", "1", "--comment", "list"),
+        ("env", "STAGE=prod", "echo", "deploy"),
+        (str(bin_dir / "fd"), "-x", "echo"),
+    ):
+        assert wrap(db, *argv) == 0
+        assert "--action-id" in capfd.readouterr().err, f"expected notice for {argv!r}"
