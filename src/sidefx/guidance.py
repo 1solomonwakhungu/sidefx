@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import re
 import shlex
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 from sidefx._redact import redact_secrets_in_text
 from sidefx.journal import PayloadMismatchError
+from sidefx.receipt import find_installed_sidefx, running_from_tool_cache
 
 OUTCOME_UNKNOWN_BANNER = "OUTCOME UNKNOWN — reconcile before retrying"
 
@@ -45,6 +48,16 @@ def _option(flag: str, value: str | Path | None) -> str:
     return f" {flag}{'=' if str(value).startswith('-') else ' '}{shlex.quote(str(value))}"
 
 
+def _sidefx_cli_prefix() -> str:
+    """Return ``uvx sidefx`` (or ``pipx run sidefx``) when invoked from a temporary tool cache."""
+    exe = Path(sys.executable).as_posix()
+    if running_from_tool_cache(exe) and not find_installed_sidefx():
+        if "pipx" in exe.lower() and not shutil.which("uvx") and shutil.which("pipx"):
+            return "pipx run sidefx"
+        return "uvx sidefx"
+    return "sidefx"
+
+
 def reconcile_command(
     action_id: str,
     *,
@@ -56,8 +69,9 @@ def reconcile_command(
     force_pending: bool = False,
 ) -> str:
     """Shell command that reconciles one action against its external system."""
+    cli = _sidefx_cli_prefix()
     return (
-        f"sidefx reconcile{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"{cli} reconcile{_db_flag(db_path)}{_option('--config', config_path)} "
         f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
         f"{_option('--actor', actor)}{_option('--github-api-url', github_api_url)}"
         f"{' --force-pending' if force_pending else ''}"
@@ -75,8 +89,9 @@ def resolve_command(
     force_pending: bool = False,
 ) -> str:
     """Shell command that records a manually verified outcome for one action."""
+    cli = _sidefx_cli_prefix()
     return (
-        f"sidefx resolve{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"{cli} resolve{_db_flag(db_path)}{_option('--config', config_path)} "
         f"--action-id {shlex.quote(action_id)}{_option('--target', target)}"
         f"{_option('--actor', actor)}{' --force-pending' if force_pending else ''} "
         f"{'--landed' if landed else '--not-landed'}"
@@ -93,9 +108,10 @@ def replay_command(
 ) -> str:
     """Shell command that answers a wrapped command from the row of a one-time ID."""
     # Without its target the ID would not match, and the command would run again.
+    cli = _sidefx_cli_prefix()
     target_flag = _option("--target", target) or " --target <original target>"
     return (
-        f"sidefx wrap{_db_flag(db_path)}{_option('--config', config_path)} "
+        f"{cli} wrap{_db_flag(db_path)}{_option('--config', config_path)} "
         f"--action-id {shlex.quote(action_id)}{target_flag}"
         f"{_option('--actor', actor)} -- <same command>"
     )
@@ -310,11 +326,12 @@ def mcp_initialize_instructions(*, deterministic_ids: bool = False) -> str:
         "intentional repeats. If a repeated call returns a `[sidefx] Duplicate call not re-sent` "
         "notice, the original result was replayed from the journal without writing again."
     )
+    cli = _sidefx_cli_prefix()
     return (
         "[sidefx] Mutating tool calls on this MCP server are protected by sidefx's write-ahead "
         f"journal. {dedupe_note} "
         "On `OUTCOME UNKNOWN` (-32002), the write may have landed—do NOT re-send or reword the "
-        "call; check remote state read-only and run `sidefx reconcile` (or "
-        "`sidefx resolve --action-id <id> --landed` / `--not-landed`) before repeating the "
+        f"call; check remote state read-only and run `{cli} reconcile` (or "
+        f"`{cli} resolve --action-id <id> --landed` / `--not-landed`) before repeating the "
         "original call unchanged."
     )
