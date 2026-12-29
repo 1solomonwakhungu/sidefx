@@ -267,8 +267,18 @@ def _no_upstream(repo: Repo) -> tuple[str, ...]:
         _no_upstream,
         lambda repo: ("push", "orign", "main"),
         lambda repo: ("push", "origin", "no-such-branch"),
+        lambda repo: ("push", "origin", "--delete", "no-such-branch"),
+        lambda repo: ("push", "origin", "main:new", ":no-such-branch"),
     ],
-    ids=["non-fast-forward", "hook-declined", "no-upstream", "unknown-remote", "bad-refspec"],
+    ids=[
+        "non-fast-forward",
+        "hook-declined",
+        "no-upstream",
+        "unknown-remote",
+        "bad-refspec",
+        "delete-missing-branch",
+        "delete-missing-branch-with-another-ref",
+    ],
 )
 def test_push_that_git_refused_is_failed(
     repo: Repo, prepare: Any, capfd: pytest.CaptureFixture[str]
@@ -276,6 +286,14 @@ def test_push_that_git_refused_is_failed(
     assert repo.wrap(*prepare(repo)) not in (0, EXIT_OUTCOME_UNKNOWN)
     assert "OUTCOME UNKNOWN" not in capfd.readouterr().err
     assert [row.status for row in rows(repo.db)] == [ActionStatus.FAILED]
+
+
+def test_branch_can_be_deleted_after_a_delete_that_found_nothing(repo: Repo) -> None:
+    delete = ("push", "origin", "--delete", "feat")
+    assert repo.wrap(*delete) not in (0, EXIT_OUTCOME_UNKNOWN)
+    repo.git("push", "-q", "origin", "main:feat")
+    assert repo.wrap(*delete) == 0
+    assert repo.remote("feat") is None
 
 
 @pytest.mark.parametrize("quiet", [(), ("-q",)])
