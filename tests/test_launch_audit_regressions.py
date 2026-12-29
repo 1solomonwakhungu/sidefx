@@ -638,6 +638,10 @@ def test_python_sdk_tool_errors_are_ambiguous_except_pre_execution() -> None:
         "Error executing tool update_item: Error creating resource from template: "
         "Error creating resource from template: ",
         "Error executing tool create_refund: Unknown resource: file:///rates.json",
+        "Error executing tool create_refund: 1 validation error for PaymentArguments\n"
+        "amount\n  Field required",
+        "Error executing tool billing:create-refund: 2 validation errors for "
+        "create_refund_fnArguments\norder_id\n  Field required",
     ):
         assert _is_ambiguous_error_text(msg) is True, f"expected ambiguous: {msg!r}"
 
@@ -664,14 +668,14 @@ def test_python_sdk_output_validation_error_is_ambiguous() -> None:
         msg = f"Error executing tool create_refund: {count} for create_refundArguments{details}"
         assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
 
-    # Renamed tools and parameters named "timeout" still fail before the tool runs.
-    for msg in (
-        "Error executing tool billing:create-refund: 2 validation errors for "
-        "create_refund_fnArguments\norder_id\n  Field required",
-        "Error executing tool create_job: 1 validation error for create_jobArguments\n"
-        "timeout\n  Field required [type=missing]",
-    ):
-        assert _is_ambiguous_error_text(msg) is False, f"expected non-ambiguous: {msg!r}"
+    # Parameters named "timeout" still fail before the tool runs.
+    assert (
+        _is_ambiguous_error_text(
+            "Error executing tool create_job: 1 validation error for create_jobArguments\n"
+            "timeout\n  Field required [type=missing]"
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
@@ -684,6 +688,7 @@ def test_python_sdk_output_validation_error_is_ambiguous() -> None:
         "Error executing tool update_item: Error creating resource from template: "
         "Error creating resource from template: ",
         "Error executing tool create_refund: 1 validation error for create_refundOutput\nresult",
+        "Error executing tool create_refund: 1 validation error for PaymentArguments\namount",
     ],
 )
 def test_mcp_proxy_does_not_resend_after_sdk_tool_crash(tmp_path: Path, error_text: str) -> None:
@@ -785,6 +790,113 @@ def test_mcp_proxy_allows_retry_after_pre_execution_sdk_rejection(
         assert response["result"]["isError"] is True
 
     assert calls.read_text(encoding="utf-8").splitlines() == ["call", "call"]
+
+
+def test_mcp_proxy_renamed_tool_uses_input_schema_title_but_blocks_internal_arguments_model(
+    tmp_path: Path,
+) -> None:
+    calls = tmp_path / "calls.txt"
+    server_script = tmp_path / "renamed_upstream.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "TOOLS = [{\n"
+        "    'name': 'billing:create-refund',\n"
+        "    'inputSchema': {'type': 'object', 'title': 'do_refundArguments'},\n"
+        "}]\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'tools/list':\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': TOOLS}}\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        mode = m['params']['arguments'].get('mode')\n"
+        f"        with open({str(calls)!r}, 'a') as f: f.write(str(mode) + '\\n')\n"
+        "        if mode == 'bad_input':\n"
+        "            txt = 'Error executing tool billing:create-refund: 1 validation error for '\n"
+        "            txt += 'do_refundArguments\\namount\\n  Field required'\n"
+        "        else:\n"
+        "            txt = 'Error executing tool billing:create-refund: 1 validation error for '\n"
+        "            txt += 'PaymentArguments\\namount\\n  Field required'\n"
+        "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {\n"
+        "            'isError': True, 'content': [{'type': 'text', 'text': txt}]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "bad_input"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "bad_input"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "internal_model"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "billing:create-refund", "arguments": {"mode": "internal_model"}},
+        },
+    ]
+    client_out = io.BytesIO()
+
+    class _OneAtATime(io.RawIOBase):
+        def __init__(self) -> None:
+            self._sent = 0
+
+        def readline(self, size: int | None = -1, /) -> bytes:
+            import time
+
+            deadline = time.monotonic() + 10
+            while client_out.getvalue().count(b"\n") < self._sent:
+                assert time.monotonic() < deadline, "no answer from proxy"
+                time.sleep(0.002)
+            if self._sent == len(requests):
+                return b""
+            self._sent += 1
+            return json.dumps(requests[self._sent - 1]).encode("utf-8") + b"\n"
+
+    db_path = tmp_path / ".sidefx" / "journal.db"
+    with Journal(db_path) as journal:
+        proxy = MCPProxy(
+            [sys.executable, str(server_script)],
+            journal=journal,
+            target="mcp:shop",
+            session_id="same-session",
+            deterministic_ids=True,
+            client_in=_OneAtATime(),  # type: ignore[arg-type]
+            client_out=client_out,
+            err_stream=io.BytesIO(),
+        )
+        assert proxy.run() == 0
+
+    by_id = {
+        r["id"]: r
+        for r in (json.loads(line) for line in client_out.getvalue().decode("utf-8").splitlines())
+    }
+    assert by_id[2]["result"]["isError"] is True
+    assert by_id[3]["result"]["isError"] is True
+    assert by_id[4]["error"]["code"] == ERR_OUTCOME_UNKNOWN
+    assert by_id[5]["error"]["code"] == ERR_OUTCOME_UNKNOWN
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "bad_input",
+        "bad_input",
+        "internal_model",
+    ]
 
 
 def test_mcp_proxy_read_only_tool_sdk_error_is_not_blocked(tmp_path: Path) -> None:
