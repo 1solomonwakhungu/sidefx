@@ -425,7 +425,7 @@ class TestGuidanceText:
         assert "\n" not in message
         assert reconcile_command("a1", db_path="/tmp/j.db") in message
         assert resolve_command("a1", landed=True, db_path="/tmp/j.db") in message
-        assert "`--not-landed`" in message
+        assert resolve_command("a1", landed=False, db_path="/tmp/j.db") in message
 
         data = outcome_unknown_data("a1", db_path="/tmp/j.db")
         assert data["journal"] == "/tmp/j.db"

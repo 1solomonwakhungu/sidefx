@@ -125,3 +125,4 @@ sidefx doctor --json              # check PATH, Python >= 3.11, .sidefx.json, jo
 - Keep `-f` on `curl`: without it an HTTP 500 also exits 0, so even a successful write is recorded as unknown and blocks the retry.
 - Wrapped `gh` commands (and `curl` POSTs to the GitHub REST API) append an HTML comment marker (`<!-- sidefx:id=... -->`) containing only the action ID to the body for crash reconciliation.
 - Do not wrap local-only commands (`git commit`, `pytest`, builds) or read-only lookups.
+- In `mcp-proxy`, Python MCP SDK tool-body errors (`Error executing tool <name>...`, except `*Arguments` validation) are recorded as `unknown` so SDK 1.x crashes cannot double-write; deliberate Python tool-body errors therefore require `sidefx resolve --not-landed` (or a new `_sidefx_action_id`) before repeating identical arguments. Servers without that wrapper that return plain `isError: true` text lacking timeout, connection, or 5xx wording are recorded as `failed`.

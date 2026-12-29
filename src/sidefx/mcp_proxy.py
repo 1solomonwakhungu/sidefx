@@ -100,19 +100,18 @@ _AMBIGUOUS_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# The MCP Python SDK reports an unexpected exception inside a tool as exactly
-# "Error executing tool <name>" and withholds the reason, so the write may have landed.
-# Deliberate tool failures and argument validation errors continue with ": <details>".
-# A crash inside a resource that the tool read is reported by its URI only.
-_BARE_TOOL_CRASH_RE = re.compile(
-    r"\s*(?:Error executing tool \S*[^\s:](?::\s*|\s*$))+"
-    r"(?:Error (?:reading resource|creating resource from template) \S+\s*)?"
-)
-# SDK 1.x validates the return value after the tool has run and reports a mismatch with the same
-# prefix. Rejected arguments, which never reach the tool, name the model "<function>Arguments".
-_OUTPUT_VALIDATION_RE = re.compile(
-    r"\s*(?:Error executing tool \S*[^\s:]:\s+)+"
-    r"\d+ validation errors? for (?!\S*Arguments(?:\s|$))\S"
+# The Python MCP SDK wraps every exception raised during a tool call as
+# "Error executing tool <name>" (SDK 2.x withholds unexpected exception text; SDK 1.x
+# appends ": <details>" for crashes and deliberate failures alike). Treat all such
+# replies as ambiguous except top-level pre-execution rejections (Pydantic "*Arguments"
+# validation, lowlevel JSON Schema "Input validation error:", and "Unknown tool:").
+_PYTHON_SDK_TOOL_ERROR_RE = re.compile(r"\s*Error executing tool \S*[^\s:](?::|\s*$)")
+_PRE_EXECUTION_TOOL_ERROR_RE = re.compile(
+    r"\s*(?:"
+    r"Error executing tool \S*[^\s:]:\s+[1-9]\d* validation errors? for \S+Arguments(?:\s|$)"
+    r"|Unknown tool:\s+\S+\s*$"
+    r"|Input validation error:\s"
+    r")"
 )
 
 # Standard JSON-RPC 2.0 and sidefx application error codes
@@ -315,10 +314,11 @@ def _build_cached_response_frame(client_id: Any, cached_result_json: bytes) -> b
 def _is_ambiguous_error_text(error_text: str | None) -> bool:
     if not error_text:
         return False
+    if _PRE_EXECUTION_TOOL_ERROR_RE.match(error_text) is not None:
+        return False
     return (
         _AMBIGUOUS_ERROR_RE.search(error_text) is not None
-        or _BARE_TOOL_CRASH_RE.fullmatch(error_text) is not None
-        or _OUTPUT_VALIDATION_RE.match(error_text) is not None
+        or _PYTHON_SDK_TOOL_ERROR_RE.match(error_text) is not None
     )
 
 
